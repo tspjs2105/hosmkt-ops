@@ -258,9 +258,17 @@
               </select>
             </div>
             <div class="row">
-              <label class="lbl" for="masterSheetId">마스터 시트 ID</label>
-              <input type="text" id="masterSheetId" />
+              <label class="lbl" for="masterSel">마스터 시트</label>
+              <select id="masterSel" style="min-width:180px"></select>
               <button id="loadTabs">탭 불러오기</button>
+              <button id="masterManageBtn" title="마스터 목록 추가/삭제">관리…</button>
+            </div>
+            <div class="row" id="masterManageBox" style="display:none">
+              <label class="lbl"></label>
+              <input type="text" id="newMasterName" placeholder="이름 (예: 약국)" style="max-width:130px" />
+              <input type="text" id="newMasterId" placeholder="시트 ID 또는 전체 URL 붙여넣기" />
+              <button id="addMasterBtn">추가</button>
+              <button id="delMasterBtn">선택 삭제</button>
             </div>
             <div class="row">
               <label class="lbl" for="masterTab">대상 탭</label>
@@ -373,7 +381,7 @@
         $('scheduleEnabled').checked = !!cfg.scheduleEnabled;
         $('showBrowser').checked = !!cfg.showBrowser;
         $('runMode').value = cfg.runMode || 'full';
-        $('masterSheetId').value = cfg.masterSheetId;
+        renderMasters(cfg);
         savedTab = cfg.masterTab || '';
         lastCfg = cfg;
         applyRangeUi(cfg);
@@ -421,9 +429,83 @@
       $('showBrowser').addEventListener('change', (e) =>
         window.api.saveConfig({ showBrowser: e.target.checked })
       );
-      $('masterSheetId').addEventListener('change', (e) =>
-        window.api.saveConfig({ masterSheetId: e.target.value.trim() })
-      );
+      // ── 마스터 선택/관리 (1.8.3) ──
+      let curMasters = [];
+      // 시트 URL 붙여넣기 허용: /d/<ID>/ 부분에서 ID만 추출. 이미 ID면 그대로.
+      function extractSheetId(s) {
+        s = String(s || '').trim();
+        const m = s.match(/\/d\/([a-zA-Z0-9_-]{20,})/);
+        return m ? m[1] : s;
+      }
+      function renderMasters(cfg) {
+        curMasters = Array.isArray(cfg.masters) ? cfg.masters.slice() : [];
+        // 최초 1회 마이그레이션: 목록이 비어 있으면 현재 활성 ID를 '병원(기존)'으로 등록.
+        if (!curMasters.length && cfg.masterSheetId) {
+          curMasters = [{ name: '병원(기존)', id: cfg.masterSheetId }];
+          window.api.saveConfig({ masters: curMasters });
+        }
+        const sel = $('masterSel');
+        sel.innerHTML = '';
+        for (const m of curMasters) {
+          const o = document.createElement('option');
+          o.value = m.id; o.textContent = m.name;
+          sel.appendChild(o);
+        }
+        // 활성 ID가 목록에 없으면(수동 편집 등) 임시 항목으로 표시.
+        if (cfg.masterSheetId && !curMasters.some((m) => m.id === cfg.masterSheetId)) {
+          const o = document.createElement('option');
+          o.value = cfg.masterSheetId; o.textContent = '(등록 안 된 ID)';
+          sel.appendChild(o);
+        }
+        sel.value = cfg.masterSheetId || '';
+      }
+      function invalidateHospitalList(msg) {
+        if (hospitalsLoaded) {
+          $('hospitalList').innerHTML = '';
+          hospitalsLoaded = false;
+          $('toggleAllHosp').style.display = 'none';
+        }
+        if (msg) appendLog(msg);
+      }
+      $('masterSel').addEventListener('change', async (e) => {
+        await window.api.saveConfig({ masterSheetId: e.target.value });
+        invalidateHospitalList('마스터 변경됨 — 탭을 다시 불러옵니다.');
+        await fetchTabs(true);
+        syncRunEnabled();
+      });
+      $('masterManageBtn').addEventListener('click', () => {
+        const box = $('masterManageBox');
+        box.style.display = box.style.display === 'none' ? '' : 'none';
+      });
+      $('addMasterBtn').addEventListener('click', async () => {
+        const name = $('newMasterName').value.trim();
+        const id = extractSheetId($('newMasterId').value);
+        if (!name || !id) { appendLog('[마스터 추가] 이름과 시트 ID(또는 URL)를 모두 입력하세요.'); return; }
+        if (curMasters.some((m) => m.id === id)) { appendLog('[마스터 추가] 이미 등록된 시트입니다.'); return; }
+        curMasters.push({ name, id });
+        await window.api.saveConfig({ masters: curMasters, masterSheetId: id });
+        $('newMasterName').value = ''; $('newMasterId').value = '';
+        renderMasters({ masters: curMasters, masterSheetId: id });
+        appendLog(`[마스터 추가] '${name}' 등록 · 선택됨 — 탭을 불러옵니다.`);
+        invalidateHospitalList();
+        await fetchTabs(true);
+        syncRunEnabled();
+      });
+      $('delMasterBtn').addEventListener('click', async () => {
+        const sel = $('masterSel');
+        const id = sel.value;
+        const idx = curMasters.findIndex((m) => m.id === id);
+        if (idx === -1) { appendLog('[마스터 삭제] 등록된 항목만 삭제할 수 있습니다.'); return; }
+        if (curMasters.length <= 1) { appendLog('[마스터 삭제] 마지막 마스터는 삭제할 수 없습니다.'); return; }
+        const removed = curMasters.splice(idx, 1)[0];
+        const nextId = curMasters[0].id;
+        await window.api.saveConfig({ masters: curMasters, masterSheetId: nextId });
+        renderMasters({ masters: curMasters, masterSheetId: nextId });
+        appendLog(`[마스터 삭제] '${removed.name}' 제거 — '${curMasters[0].name}' 선택됨.`);
+        invalidateHospitalList();
+        await fetchTabs(true);
+        syncRunEnabled();
+      });
 
       $('masterTab').addEventListener('change', (e) => {
         savedTab = e.target.value;

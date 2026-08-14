@@ -270,7 +270,7 @@ async function run({ config, log, resume = false, journal = null, control = null
   const existing = resume && journal ? journal.loadProgress() : null;
   const progress = {
     date: today,
-    tab: S.scopeKey(config), // 이어하기 저널 스코프 키(대상 탭 설정·월 전환 시 달라짐)
+    tab: S.journalScopeKey(config), // 이어하기 저널 스코프 키(대상 탭 설정·월 전환·마스터 변경 시 달라짐)
     startedAt: (existing && existing.startedAt) || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     completed: existing && Array.isArray(existing.completed) ? [...existing.completed] : [],

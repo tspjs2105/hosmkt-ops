@@ -209,6 +209,13 @@ function resolveScope(cfg, allTabs, d) {
   return { mode: 'auto', modeLabel: '자동·현재 월', months: cur ? [cur.name] : [], startOrd: nowOrd, endOrd: nowOrd };
 }
 
+// 1.8.3: 이어하기 저널 키에 마스터 ID를 포함 — 마스터(병원/약국/브랜드)를 바꿔 돌리면
+// 이전 마스터의 진행 기록이 새 실행에 잘못 이어지지 않도록 분리한다.
+function journalScopeKey(cfg, d) {
+  const mid = String((cfg && cfg.masterSheetId) || '').slice(0, 8);
+  return scopeKey(cfg, d) + (mid ? `@${mid}` : '');
+}
+
 // 이어하기 저널 검증용 스코프 키(allTabs 불필요 — cfg+현재시각만으로 결정).
 // 대상 탭 설정이 바뀌거나 월이 넘어가면 키가 달라져 이전 진행을 새로 시작한다.
 function scopeKey(cfg, d) {
@@ -427,6 +434,7 @@ module.exports = {
   currentYearMonthTab,
   resolveScope,
   scopeKey,
+  journalScopeKey,
   colToA1,
   extractSheetId,
   makeSheetsClient,
@@ -594,6 +602,12 @@ if (require.main === module) {
   assert.strictEqual(scopeKey({ masterTab: '25년 3월' }, D), '25년 3월');
   assert.strictEqual(scopeKey({ masterTab: 'auto' }, D), 'ym:' + (2026 * 12 + 8));
   assert.strictEqual(scopeKey({ masterTab: '' }, D), 'ym:' + (2026 * 12 + 8));
+
+  // journalScopeKey (1.8.3: 마스터별 저널 분리)
+  assert.strictEqual(journalScopeKey({ masterTab: 'all', masterSheetId: '17kM5Y8pDEsbfOfx' }, D), 'all@17kM5Y8p');
+  assert.strictEqual(journalScopeKey({ masterTab: 'all', masterSheetId: '12OlZKA1nja' }, D), 'all@12OlZKA1');
+  assert.strictEqual(journalScopeKey({ masterTab: 'all' }, D), 'all');
+  assert.ok(journalScopeKey({ masterTab: 'all', masterSheetId: 'A' }, D) !== journalScopeKey({ masterTab: 'all', masterSheetId: 'B' }, D));
 
   // nowStamp: 로컬 'YYYY-MM-DD HH:mm' (수집상태 스탬프)
   assert.strictEqual(nowStamp(new Date(2026, 6, 5, 9, 3)), '2026-07-05 09:03');

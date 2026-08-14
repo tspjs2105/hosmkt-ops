@@ -24,7 +24,7 @@ app.on('web-contents-created', (_e, contents) => {
 });
 
 const { loadConfig, saveConfig, PRESET_SITES } = require('./src/config');
-const { readServiceEmail, makeSheetsClient, getSheetTabs, todayIso, getMasterHospitals, currentMonthTabName, currentYearMonthTab, scopeKey } = require('./src/sheets');
+const { readServiceEmail, makeSheetsClient, getSheetTabs, todayIso, getMasterHospitals, currentMonthTabName, currentYearMonthTab, scopeKey, journalScopeKey } = require('./src/sheets');
 const runner = require('./src/runner');
 const journal = require('./src/journal');
 
@@ -144,7 +144,7 @@ async function decideResume(trigger) {
 
   // 저널이 다른 마스터 탭 기준이면 완료 목록을 신뢰할 수 없음 — 새로 시작.
   const cfg = loadConfig();
-  const expectedTab = scopeKey(cfg);
+  const expectedTab = journalScopeKey(cfg);
   if (p.tab && p.tab !== expectedTab) {
     sendLog(`미완료 저널이 다른 탭(${p.tab}) 기준 — 새로 시작합니다.`);
     return { resume: false };
