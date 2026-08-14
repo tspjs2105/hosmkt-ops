@@ -676,7 +676,7 @@
       }
 
       // ── 진행 배너 상태 ──
-      const bn = { months: [], curIdx: -1, mode: '', sites: '', hosp: '', hospN: 0, updated: 0, done: false, i: 0, n: 0 };
+      const bn = { months: [], curIdx: -1, mode: '', sites: '', hosp: '', hospN: 0, updated: 0, done: false, i: 0, n: 0, hK: 0, hN: 0, rowTab: '', rowI: 0, rowN: 0 };
       function renderSites(elId, label) {
         const has = (k) => (label || '').indexOf(k) !== -1;
         const badge = (on, cls, name) => '<span class="bsite ' + (on ? cls : 'off') + '"><span class="bb"></span>' + name + '</span>';
@@ -707,6 +707,7 @@
         let mm;
         if (/^===\s*실행 시작/.test(line)) {
           bn.months = []; bn.curIdx = -1; bn.mode = ''; bn.hosp = ''; bn.hospN = 0; bn.updated = 0; bn.done = false; bn.i = 0; bn.n = 0;
+          bn.hK = 0; bn.hN = 0; bn.rowTab = ''; bn.rowI = 0; bn.rowN = 0;
           rb.className = ''; $('bnHead').textContent = '실행 준비 중…'; $('bnSub').textContent = '';
           $('bnProg').style.display = 'none'; $('bnCount').innerHTML = '<b>0</b><br>갱신';
           return;
@@ -728,6 +729,15 @@
           updateHead(); renderChips();
           return;
         }
+        if ((mm = line.match(/^▶ 병원 진행:\s*(.+?)\s*\((\d+)\/(\d+)\)/))) {
+          bn.hosp = mm[1].trim(); bn.hK = parseInt(mm[2], 10); bn.hN = parseInt(mm[3], 10);
+          bn.rowTab = ''; bn.rowI = 0; bn.rowN = 0;
+          updateHead(); return;
+        }
+        if ((mm = line.match(/^▶ 행 진행:\s*(.+?)\s+(\d+)\/(\d+)\s*$/))) {
+          bn.rowTab = mm[1].trim(); bn.rowI = parseInt(mm[2], 10); bn.rowN = parseInt(mm[3], 10);
+          updateHead(); return;
+        }
         if ((mm = line.match(/^▶\s*(.+?)\s*처리 시작$/))) { bn.hosp = mm[1].trim(); bn.hospN++; updateHead(); return; }
         if (/^\s*\[갱신\]/.test(line)) { bn.updated++; $('bnCount').innerHTML = '<b>' + bn.updated + '</b><br>갱신'; return; }
         if (/^===\s*완료/.test(line) || /완료\.$/.test(line)) { setBannerDone(); return; }
@@ -740,7 +750,12 @@
         $('bnHead').innerHTML = (month ? '지금 <span class="bmonth">' + month + '</span> 수집 중 ' : '수집 중 ') + tag;
         let sub = '';
         if (bn.months.length > 1 && bn.n) sub = '기간 중 ' + bn.i + ' / ' + bn.n + '번째 달';
-        if (bn.hosp) sub += (sub ? ' · ' : '') + '병원 ' + bn.hospN + '곳째 · ' + bn.hosp;
+        if (bn.hN) {
+          sub += (sub ? ' · ' : '') + '병원 ' + bn.hK + '/' + bn.hN + ' · ' + bn.hosp;
+        } else if (bn.hosp) {
+          sub += (sub ? ' · ' : '') + '병원 ' + bn.hospN + '곳째 · ' + bn.hosp;
+        }
+        if (bn.rowN) sub += (sub ? ' · ' : '') + '이번 탭 ' + bn.rowI + '/' + bn.rowN + '행';
         $('bnSub').textContent = sub;
       }
       function setBannerDone() {

@@ -21,6 +21,13 @@ function normLabel(s) {
   return String(s == null ? '' : s).replace(/\s/g, '').trim();
 }
 
+// 1.8.2: 마스터 목록 헤더 판정. 병원 마스터 외에 약국/브랜드 링크 모음집도 마스터로 쓸 수 있게
+// 이름 열 라벨(병원명/약국명/브랜드명)을 폭넓게 인식한다. 열 배치(B~E)는 동일해야 함.
+function isMasterHeaderRow(labels) {
+  const hasName = labels.some((l) => l.includes('병원명') || l.includes('약국명') || l.includes('브랜드명'));
+  return hasName && labels.some((l) => l.includes('구글시트주소'));
+}
+
 // 헤더 행 안에서 열 인덱스 매핑. 없으면 -1.
 // rowLabels: 셀 라벨 배열(문자열)
 function detectColumns(rowLabels) {
@@ -311,7 +318,7 @@ async function getMasterHospitals(sheets, masterSheetId, monthTab) {
   let headerIdx = -1;
   for (let r = 0; r < Math.min(HEADER_SCAN_ROWS, rows.length); r++) {
     const labels = (rows[r] || []).map(normLabel);
-    if (labels.some((l) => l.includes('병원명')) && labels.some((l) => l.includes('구글시트주소'))) {
+    if (isMasterHeaderRow(labels)) {
       headerIdx = r;
       break;
     }
@@ -414,6 +421,7 @@ module.exports = {
   todayIso,
   nowStamp,
   currentMonthTabName,
+  isMasterHeaderRow,
   parseYearMonth,
   orderedMonthTabs,
   currentYearMonthTab,
@@ -538,6 +546,13 @@ if (require.main === module) {
 
   // currentMonthTabName
   assert.strictEqual(currentMonthTabName(new Date(2026, 6, 5)), '7월');
+
+  // isMasterHeaderRow (1.8.2: 약국/브랜드 마스터 인식)
+  assert.strictEqual(isMasterHeaderRow(['', '순번', '병원명', '구글 시트 주소', '비고'].map((x) => x.replace(/\s/g, ''))), true);
+  assert.strictEqual(isMasterHeaderRow(['', '순번', '약국명', '구글시트주소', '비고']), true);
+  assert.strictEqual(isMasterHeaderRow(['', '순번', '브랜드명', '구글시트주소', '비고']), true);
+  assert.strictEqual(isMasterHeaderRow(['', '순번', '업체명', '구글시트주소', '비고']), false);
+  assert.strictEqual(isMasterHeaderRow(['', '순번', '약국명', '주소', '비고']), false);
 
   // parseYearMonth
   assert.deepStrictEqual(parseYearMonth('26년 8월'), { name: '26년 8월', year: 2026, month: 8, ord: 2026 * 12 + 8 });

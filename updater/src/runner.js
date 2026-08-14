@@ -323,12 +323,16 @@ async function run({ config, log, resume = false, journal = null, control = null
       await finalSweep({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
     } else {
     let monthIdx = 0;
+    // 1.8.2: 전체 진행 표시용 — 이번 실행에서 돌 병원(약국/브랜드) 총수와 순번.
+    const hospTotal = hospitalGroups.reduce((a, g) => a + g.hospitals.length, 0);
+    let hospSeq = 0;
     for (const grp of hospitalGroups) {
       await gate(control);
       monthIdx++;
       if (grp.month) emit(`▶ 진행 월: ${grp.month} (${monthIdx}/${hospitalGroups.length})`);
       for (const hosp of grp.hospitals) {
         await gate(control); // 병원 시작 전 일시정지/정지 확인
+        hospSeq++;
         if (Array.isArray(only) && only.length && !only.includes(hosp.name)) {
           emit(`[선택 제외] ${hosp.name}`);
           continue;
@@ -345,6 +349,7 @@ async function run({ config, log, resume = false, journal = null, control = null
           continue;
         }
         summary.hospitals++;
+        emit(`▶ 병원 진행: ${hosp.name} (${hospSeq}/${hospTotal})`);
         try {
           await processHospital({ sheets, wins, hosp, today, emit, summary, control, managed, authorCache, onlyTabs, notify });
           // 성공한 병원만 완료로 기록 — 실패 병원을 완료 처리하면
@@ -494,6 +499,9 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
     rowIdx[j] = tmp;
   }
 
+  // 1.8.2: 탭 내 행 진행 표시 — 5행마다·마지막에 카운터 emit(로그 폭증 방지).
+  const rowTotal = rowIdx.length;
+  let rowDone = 0;
   for (const r of rowIdx) {
     try {
       await processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify });
@@ -501,6 +509,10 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
       if (isFatal(err)) throw err;
       emit(`    [행 오류] [${hospName}] ${tab}!${r + 1} — ${err && err.message ? err.message : err}`);
       summary.errors.push(`${hospName}/${tab}!${r + 1}: ${err && err.message ? err.message : err}`);
+    }
+    rowDone++;
+    if (rowTotal && (rowDone % 5 === 0 || rowDone === rowTotal)) {
+      emit(`▶ 행 진행: ${tab} ${rowDone}/${rowTotal}`);
     }
   }
 }
