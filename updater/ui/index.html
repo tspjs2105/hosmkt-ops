@@ -214,6 +214,7 @@
               <select id="masterTab">
                 <option value="" disabled selected>탭 선택…</option>
                 <option value="auto">자동(현재 월)</option>
+                <option value="all">전체(모든 탭)</option>
               </select>
             </div>
             <div class="row">
@@ -303,19 +304,20 @@
       }
 
       // 탭 목록으로 select 채우기. 고정 옵션(placeholder + 자동) 유지, 불러온 탭 추가.
-      // 저장된 masterTab('auto' 또는 탭명)이면 선택, 아니면 placeholder 유지.
+      // 저장된 masterTab('auto'/'all' 또는 탭명)이면 선택, 아니면 placeholder 유지.
       function fillTabs(tabs) {
         const sel = $('masterTab');
         sel.innerHTML =
           '<option value="" disabled>탭 선택…</option>' +
-          '<option value="auto">자동(현재 월)</option>';
+          '<option value="auto">자동(현재 월)</option>' +
+          '<option value="all">전체(모든 탭)</option>';
         for (const t of tabs) {
           const opt = document.createElement('option');
           opt.value = t;
           opt.textContent = t;
           sel.appendChild(opt);
         }
-        const canSelect = savedTab === 'auto' || tabs.includes(savedTab);
+        const canSelect = savedTab === 'auto' || savedTab === 'all' || tabs.includes(savedTab);
         sel.value = canSelect ? savedTab : '';
         if (!canSelect) savedTab = '';
         syncRunEnabled();

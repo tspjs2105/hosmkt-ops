@@ -144,7 +144,9 @@ async function decideResume(trigger) {
 
   // 저널이 다른 마스터 탭 기준이면 완료 목록을 신뢰할 수 없음 — 새로 시작.
   const cfg = loadConfig();
-  const expectedTab = cfg.masterTab && cfg.masterTab !== 'auto' ? cfg.masterTab : currentMonthTabName();
+  const expectedTab = cfg.masterTab === 'all'
+    ? 'all'
+    : (cfg.masterTab && cfg.masterTab !== 'auto' ? cfg.masterTab : currentMonthTabName());
   if (p.tab && p.tab !== expectedTab) {
     sendLog(`미완료 저널이 다른 탭(${p.tab}) 기준 — 새로 시작합니다.`);
     return { resume: false };

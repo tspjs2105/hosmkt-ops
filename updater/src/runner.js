@@ -145,10 +145,42 @@ async function run({ config, log, resume = false, journal = null, control = null
   // 2. Sheets 클라이언트
   const { sheets } = S.makeSheetsClient(config.serviceKeyPath);
 
-  // 3. 마스터 병원 목록 (설정 탭 또는 현재 월 탭)
-  const monthTab = config.masterTab && config.masterTab !== 'auto' ? config.masterTab : S.currentMonthTabName();
-  emit(`마스터 시트 '${monthTab}' 탭에서 병원 목록 읽는 중...`);
-  const hospitals = await S.getMasterHospitals(sheets, config.masterSheetId, monthTab);
+  // 3. 마스터 병원 목록 — 'all'(전체 탭)이면 모든 탭을 순서대로 훑어 병원을 모은다
+  // (시트 ID로 중복 제거: 같은 병원이 여러 달 탭에 있어도 1회만 — 병원 시트의 모든 탭을 어차피 순회).
+  // 아니면 설정 탭('auto'/빈값 = 현재 월 탭) 하나만 읽는다.
+  const allMasterTabs = config.masterTab === 'all';
+  const monthTab = allMasterTabs
+    ? 'all'
+    : (config.masterTab && config.masterTab !== 'auto' ? config.masterTab : S.currentMonthTabName());
+  let hospitals;
+  if (allMasterTabs) {
+    emit('마스터 시트 전체 탭에서 병원 목록 읽는 중...');
+    const masterTabs = await S.getSheetTabs(sheets, config.masterSheetId);
+    hospitals = [];
+    const seenSheets = new Set();
+    for (const t of masterTabs) {
+      let list;
+      try {
+        list = await S.getMasterHospitals(sheets, config.masterSheetId, t);
+      } catch (err) {
+        emit(`  [마스터 탭 스킵] '${t}' — ${err && err.message ? err.message : err}`);
+        continue;
+      }
+      if (!list.length) continue; // 병원 목록 헤더가 없는 탭(설정/통계 등)은 조용히 패스
+      let added = 0;
+      for (const h of list) {
+        const key = S.extractSheetId(h.url) || `${h.name}\u0000${h.url}`;
+        if (seenSheets.has(key)) continue;
+        seenSheets.add(key);
+        hospitals.push(h);
+        added++;
+      }
+      emit(`  · '${t}' 탭: 병원 ${list.length}곳${added < list.length ? ` (중복 제외 신규 ${added})` : ''}`);
+    }
+  } else {
+    emit(`마스터 시트 '${monthTab}' 탭에서 병원 목록 읽는 중...`);
+    hospitals = await S.getMasterHospitals(sheets, config.masterSheetId, monthTab);
+  }
   emit(`병원 ${hospitals.length}곳 발견.`);
 
   const managed = { xhs: managedXhs, douyin: managedDouyin };
@@ -933,6 +965,14 @@ if (require.main === module) {
     assert.ok(skipBlocked('차단 2026-07-19 10:05', todayStr), '오늘 차단 스탬프면 재기입 생략');
     assert.ok(!skipBlocked('차단 2026-07-18 10:05', todayStr), '어제 차단 스탬프면 재기입');
     assert.ok(!skipBlocked('2026-07-19 10:05', todayStr), '성공 스탬프는 차단 아님 → 재기입');
+
+        // 15) 마스터 탭 해석: 'all' → 전체 스캔, ''/'auto'/null → 현재 월, 그 외 → 지정 탭
+    const resolveTab = (mt) => (mt === 'all' ? 'all' : (mt && mt !== 'auto' ? mt : S.currentMonthTabName()));
+    assert.strictEqual(resolveTab('all'), 'all');
+    assert.strictEqual(resolveTab('7월'), '7월');
+    assert.strictEqual(resolveTab(''), S.currentMonthTabName());
+    assert.strictEqual(resolveTab('auto'), S.currentMonthTabName());
+    assert.strictEqual(resolveTab(null), S.currentMonthTabName());
 
     console.log('runner.js 셀프테스트 통과');
   })().catch((e) => {
