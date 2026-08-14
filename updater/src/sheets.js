@@ -28,6 +28,15 @@ function isMasterHeaderRow(labels) {
   return hasName && labels.some((l) => l.includes('구글시트주소'));
 }
 
+// 1.8.4: 헤더 라벨로 마스터 종류 판별 → '병원' | '약국' | '브랜드' | null.
+// 병원 마스터는 비고=제외 사유(비고 있으면 스킵), 약국/브랜드 마스터는 비고=콘텐츠 설명(스킵 안 함).
+function masterKind(labels) {
+  if (labels.some((l) => l.includes('병원명'))) return '병원';
+  if (labels.some((l) => l.includes('약국명'))) return '약국';
+  if (labels.some((l) => l.includes('브랜드명'))) return '브랜드';
+  return null;
+}
+
 // 헤더 행 안에서 열 인덱스 매핑. 없으면 -1.
 // rowLabels: 셀 라벨 배열(문자열)
 function detectColumns(rowLabels) {
@@ -331,6 +340,7 @@ async function getMasterHospitals(sheets, masterSheetId, monthTab) {
     }
   }
   if (headerIdx === -1) return [];
+  const kind = masterKind((rows[headerIdx] || []).map(normLabel)); // 1.8.4: 마스터 종류(비고 규칙 분기용)
   const hospitals = [];
   // 브리프 명시: B=순번, C=병원명, D=시트URL, E=비고 (0-based 1..4)
   for (let r = headerIdx + 1; r < rows.length; r++) {
@@ -339,7 +349,7 @@ async function getMasterHospitals(sheets, masterSheetId, monthTab) {
     const url = (row[3] || '').trim();
     const note = (row[4] || '').trim();
     if (!name && !url) continue;
-    hospitals.push({ order: (row[1] || '').trim(), name, url, note });
+    hospitals.push({ order: (row[1] || '').trim(), name, url, note, kind });
   }
   return hospitals;
 }
@@ -429,6 +439,7 @@ module.exports = {
   nowStamp,
   currentMonthTabName,
   isMasterHeaderRow,
+  masterKind,
   parseYearMonth,
   orderedMonthTabs,
   currentYearMonthTab,
@@ -561,6 +572,12 @@ if (require.main === module) {
   assert.strictEqual(isMasterHeaderRow(['', '순번', '브랜드명', '구글시트주소', '비고']), true);
   assert.strictEqual(isMasterHeaderRow(['', '순번', '업체명', '구글시트주소', '비고']), false);
   assert.strictEqual(isMasterHeaderRow(['', '순번', '약국명', '주소', '비고']), false);
+
+  // masterKind (1.8.4: 비고 규칙 분기)
+  assert.strictEqual(masterKind(['', '순번', '병원명', '구글시트주소', '비고']), '병원');
+  assert.strictEqual(masterKind(['', '순번', '약국명', '구글시트주소', '비고']), '약국');
+  assert.strictEqual(masterKind(['', '순번', '브랜드명', '구글시트주소', '비고']), '브랜드');
+  assert.strictEqual(masterKind(['', '순번', '업체명', '구글시트주소', '비고']), null);
 
   // parseYearMonth
   assert.deepStrictEqual(parseYearMonth('26년 8월'), { name: '26년 8월', year: 2026, month: 8, ord: 2026 * 12 + 8 });

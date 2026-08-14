@@ -342,7 +342,17 @@ async function run({ config, log, resume = false, journal = null, control = null
           summary.resumedSkip++;
           continue;
         }
-        if (hosp.note) {
+        // 1.8.4: 시트 주소가 빈 행은 처리 불가 → 스킵(이전엔 빈 ID로 API 호출해 [오류]로 새던 케이스).
+        if (!hosp.url) {
+          emit(`[스킵] ${hosp.name} — 구글 시트 주소 없음`);
+          summary.skipped++;
+          markDone(journal, progress, done, hosp.name);
+          continue;
+        }
+        // 1.8.4: 비고 스킵은 병원 마스터에만 적용(병원: 비고=제외 사유).
+        // 약국/브랜드 마스터의 비고는 콘텐츠 설명("KOL 8" 등)이므로 무시하고 수집한다.
+        const noteSkips = !hosp.kind || hosp.kind === '병원';
+        if (hosp.note && noteSkips) {
           emit(`[스킵] ${hosp.name} — 비고: ${hosp.note}`);
           summary.skipped++;
           markDone(journal, progress, done, hosp.name);
