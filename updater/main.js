@@ -217,7 +217,11 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     const errTag = summary.errors.length ? ` (오류 ${summary.errors.length}건)` : '';
     notify('HosMKT 갱신 완료' + resumeTag + stopTag + errTag, body);
     sendLog(`=== 완료: ${body} ===`);
-    if (summary.errors.length) sendLog(`오류 ${summary.errors.length}건 (로그 참조)`);
+    if (summary.errors.length) {
+      // 1.8.5: 오류를 끝에 한데 모아 로그에 남긴다(수천 줄에 묻히지 않게). UI 오류 패널도 이 목록을 표시.
+      sendLog(`── 오류 ${summary.errors.length}건 ──`);
+      summary.errors.forEach((e, i) => sendLog(`  ${i + 1}. ${e}`));
+    }
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('run-summary', summary);
     return { ok: true, summary };
   } catch (err) {

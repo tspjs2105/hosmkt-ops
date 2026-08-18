@@ -156,6 +156,12 @@
       #clearLogBtn { padding: 3px 10px; font-size: 12px; }
       .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; }
       .summary span b { font-size: 16px; }
+      #errorPanel { margin-bottom: 10px; }
+      .errbox { border: 1px solid #f0c0c0; background: #fdf3f3; border-radius: 8px; padding: 8px 12px; }
+      .errbox > summary { cursor: pointer; font-weight: 600; color: #b3261e; font-size: 13px; }
+      .errlist { margin: 8px 0 4px; padding-left: 18px; max-height: 220px; overflow: auto; font-size: 12px; color: #7a2018; }
+      .errlist li { margin: 2px 0; word-break: break-all; }
+      .errhint { font-size: 11px; color: #9a6b66; margin-top: 4px; }
       #log {
         background: #1e2127;
         color: #d4d8de;
@@ -344,6 +350,7 @@
           <button id="clearLogBtn">로그 지우기</button>
         </div>
         <div class="summary" id="summary"></div>
+        <div id="errorPanel" style="display:none"></div>
         <div id="log"></div>
       </section>
     </main>
@@ -788,6 +795,7 @@
 
         let mm;
         if (/^===\s*실행 시작/.test(line)) {
+          renderErrors([]); // 이전 실행 오류 패널 초기화
           bn.months = []; bn.curIdx = -1; bn.mode = ''; bn.hosp = ''; bn.hospN = 0; bn.updated = 0; bn.done = false; bn.i = 0; bn.n = 0;
           bn.hK = 0; bn.hN = 0; bn.rowTab = ''; bn.rowI = 0; bn.rowN = 0;
           rb.className = ''; $('bnHead').textContent = '실행 준비 중…'; $('bnSub').textContent = '';
@@ -880,7 +888,23 @@
           '<span>dead <b>' + s.deadRows + '</b></span>' +
           '<span>스킵 <b>' + s.skipped + '</b></span>' +
           '<span>오류 <b>' + s.errors.length + '</b></span>';
+        renderErrors(s.errors || []);
       });
+
+      // 1.8.5: 최근 실행 오류를 한 곳에 모아 보여준다(수천 줄 로그에서 안 묻히게).
+      function esc(x) { return String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+      function renderErrors(errors) {
+        const el = $('errorPanel');
+        if (!errors || !errors.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+        const items = errors.map((e, i) => '<li>' + (i + 1) + '. ' + esc(e) + '</li>').join('');
+        el.innerHTML =
+          '<details open class="errbox">' +
+          '<summary>⚠ 이번 실행 오류 ' + errors.length + '건 — 펼쳐보기</summary>' +
+          '<ul class="errlist">' + items + '</ul>' +
+          '<div class="errhint">형식: 병원/약국·탭·행 위치. 대부분 편집자 공유 누락 또는 일시 접근 실패입니다. 해당 시트 공유를 확인하거나 다시 실행하면 정리됩니다.</div>' +
+          '</details>';
+        el.style.display = '';
+      }
 
       // 시작: 설정 로드 → 탭 자동 불러오기(키·마스터ID 기본값 존재)
       (async () => {
