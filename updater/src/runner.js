@@ -12,6 +12,14 @@ const XHS_ROTATE_EVERY = 20;
 // 반응형 신원 교체: 튕김(dead/login)은 세션 스로틀이 대부분 → 새 신원으로 같은 링크를 재수집.
 const STICKY_FAIL_LIMIT = 4; // 새 세션으로도 이만큼 연속 실패하면 클러스터 → 쿨다운(rotation 폭주 방지)
 
+// 1.9.11: 연속 차단(짧은 쿨다운 3회 실패) 시 즉시 종료하는 대신 장기 휴식 후 재개한다.
+// IP 위험제어는 시간이 지나면 자동 해제(실측 10~15분+)되므로 늦더라도 완주가 낫다.
+// n번째(1-base) 장기 휴식 시간(ms). 소진되면 null = 실제 차단으로 보고 종료.
+const LONG_REST_STEPS = [15 * 60000, 30 * 60000, 60 * 60000];
+function nextLongRest(n) {
+  return n >= 1 && n <= LONG_REST_STEPS.length ? LONG_REST_STEPS[n - 1] : null;
+}
+
 // 타겟 재시도(retryList/수동)용 최종 스윕 라운드. 각 라운드 시작 시 새 세션을 확보해 재수집.
 const FINAL_SWEEP_MAX_ROUNDS = 3;
 
@@ -331,13 +339,23 @@ async function run({ config, log, resume = false, journal = null, control = null
     // 1.8.2: 전체 진행 표시용 — 이번 실행에서 돌 병원(약국/브랜드) 총수와 순번.
     const hospTotal = hospitalGroups.reduce((a, g) => a + g.hospitals.length, 0);
     let hospSeq = 0;
+    // 1.9.11: 차단 중단 시 "몇 곳을 못 돌았는지" 정직하게 보고하기 위한 추적.
+    summary.hospTotal = hospTotal;
+    summary.hospSeq = 0;
+    // 1.9.11: 월 작업 사이 휴식(분) — 요청량을 시간으로 분산해 위험제어 문턱을 낮춘다.
+    const interRestMs = Math.max(0, Number(config.interRestMin != null ? config.interRestMin : 3)) * 60000;
     for (const grp of hospitalGroups) {
       await gate(control);
       monthIdx++;
+      if (monthIdx > 1 && interRestMs > 0) {
+        emit(`… 월 작업 간 휴식 ${Math.round(interRestMs / 60000)}분 (차단 회피)`);
+        await gatedSleep(interRestMs, control);
+      }
       if (grp.month) emit(`▶ 진행 월: ${grp.month} (${monthIdx}/${hospitalGroups.length})`);
       for (const hosp of grp.hospitals) {
         await gate(control); // 병원 시작 전 일시정지/정지 확인
         hospSeq++;
+        summary.hospSeq = hospSeq;
         if (Array.isArray(only) && only.length && !only.includes(hosp.name)) {
           emit(`[선택 제외] ${hosp.name}`);
           continue;
@@ -417,7 +435,10 @@ async function run({ config, log, resume = false, journal = null, control = null
 
   if (summary.blocked) {
     // 저널 finished 저장 안 함 → 잠잠할 때 재실행 시 이어하기 가능.
-    emit('샤오홍슈 위험제어로 작업 중단 — 부분 결과 반환. 잠잠해지면 재실행하세요.');
+    // 1.9.11: "몇 곳을 못 돌았는지"를 명시 — '완료·오류 0'처럼 보이는 침묵 누락 방지.
+    const un = Math.max(0, (summary.hospTotal || 0) - (summary.hospSeq || 0));
+    summary.unvisited = un;
+    emit(`⛔ 샤오홍슈 위험제어로 작업 중단 — 병원 ${summary.hospSeq || 0}/${summary.hospTotal || 0}에서 멈춤 · 미수집 ${un}곳(+ 진행 중 1곳 일부). 잠잠해지면 재실행하세요(미완성만 모드 권장).`);
     return summary;
   }
 
@@ -771,9 +792,25 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
             emit('    → 카나리 정상 — 세션 회복, 계속 진행.');
             summary.clusterCooldowns = 0;
           } else if (summary.clusterCooldowns >= 3) {
-            emit('    ⛔ 쿨다운 3회에도 카나리 막힘 — 실제 차단. 작업 종료(잠잠할 때 재실행).');
-            summary.blocked = true;
-            throw blockedErr();
+            // 1.9.11: 즉시 종료 대신 장기 휴식 사다리(15→30→60분) — IP 스로틀은 시간이 풀어준다.
+            // 휴식 후 신원 교체 + 카나리 재확인, 짧은 쿨다운 사다리를 처음부터 다시 돈다.
+            summary.longRests = (summary.longRests || 0) + 1;
+            const restMs = nextLongRest(summary.longRests);
+            if (restMs == null) {
+              emit(`    ⛔ 장기 휴식 ${LONG_REST_STEPS.length}회에도 카나리 막힘 — 실제 차단. 작업 종료(잠잠할 때 재실행).`);
+              summary.blocked = true;
+              throw blockedErr();
+            }
+            emit(`    ⏸⏸ 연속 차단 — 장기 휴식 ${summary.longRests}/${LONG_REST_STEPS.length}: ${Math.round(restMs / 60000)}분 대기 후 재개 시도(정지 버튼 유효)...`);
+            await gatedSleep(restMs, control);
+            await wins.rotateXhs();
+            summary.clusterCooldowns = 0;
+            if (await C.canaryAlive(wins.ensureXhs())) {
+              emit('    → 장기 휴식 후 카나리 정상 — 세션 회복, 이어서 진행.');
+              summary.longRests = 0; // 회복 시 휴식 예산 리셋(새 차단은 새로 판단)
+            } else {
+              emit('    → 아직 막힘 — 계속 진행하며 재판단(다음 클러스터에서 다시 휴식/종료).');
+            }
           }
         }
         return;
@@ -1065,6 +1102,13 @@ if (require.main === module) {
     assert.strictEqual(resolveTab(''), S.currentMonthTabName());
     assert.strictEqual(resolveTab('auto'), S.currentMonthTabName());
     assert.strictEqual(resolveTab(null), S.currentMonthTabName());
+
+    // 1.9.11: 장기 휴식 사다리 — 15/30/60분, 소진 시 null(실제 차단 판정)
+    assert.strictEqual(nextLongRest(1), 15 * 60000, '1차 휴식 15분');
+    assert.strictEqual(nextLongRest(2), 30 * 60000, '2차 휴식 30분');
+    assert.strictEqual(nextLongRest(3), 60 * 60000, '3차 휴식 60분');
+    assert.strictEqual(nextLongRest(4), null, '4차는 없음 → 실제 차단 판정');
+    assert.strictEqual(nextLongRest(0), null, '0/음수 방어');
 
     console.log('runner.js 셀프테스트 통과');
   })().catch((e) => {

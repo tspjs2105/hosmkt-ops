@@ -273,17 +273,19 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     const offTag = summary.offTarget > 0 ? ` · 대상외 ${summary.offTarget}` : '';
     const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
     const dyTag = summary.dyRedirects > 0 ? ` · 도우인 의심삭제 ${summary.dyRedirects}` : '';
-    const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows}${undelTag} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${douyinTag}${dyTag}`;
+    // 1.9.11: 차단 중단이면 완료로 위장하지 않는다 — 미수집 병원 수를 명시.
+    const blockTag = summary.blocked ? ` · 미수집 병원 ${summary.unvisited || 0}곳` : '';
+    const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows}${undelTag} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${douyinTag}${dyTag}${blockTag}`;
     const errTag = summary.errors.length ? ` (오류 ${summary.errors.length}건)` : '';
-    notify('HosMKT 갱신 완료' + resumeTag + stopTag + errTag, body);
-    sendLog(`=== 완료: ${body} ===`);
+    notify((summary.blocked ? 'HosMKT 갱신 중단(차단)' : 'HosMKT 갱신 완료') + resumeTag + stopTag + errTag, body);
+    sendLog(`=== ${summary.blocked ? '차단 중단' : '완료'}: ${body} ===`);
     if (summary.errors.length) {
       // 1.8.5: 오류를 끝에 한데 모아 로그에 남긴다(수천 줄에 묻히지 않게). UI 오류 패널도 이 목록을 표시.
       sendLog(`── 오류 ${summary.errors.length}건 ──`);
       summary.errors.forEach((e, i) => sendLog(`  ${i + 1}. ${e}`));
     }
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('run-summary', summary);
-    await finishStatusReporter(summary.stopped ? '정지' : '완료', { updatedCells: summary.updatedCells, undeleted: summary.undeleted || 0, errors: summary.errors.length });
+    await finishStatusReporter(summary.stopped ? '정지' : (summary.blocked ? '차단 중단' : '완료'), { updatedCells: summary.updatedCells, undeleted: summary.undeleted || 0, errors: summary.errors.length });
     return { ok: true, summary };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
@@ -334,6 +336,19 @@ async function executeQueue() {
       }
       const job = jobs[i];
       const jobName = job.name || `작업 ${i + 1}`;
+      // 1.9.11: 작업 사이 휴식 — 요청량을 시간으로 분산해 위험제어 문턱을 낮춘다(정지 시 즉시 탈출).
+      const restMin = Math.max(0, Number(base.interRestMin != null ? base.interRestMin : 3));
+      if (i > 0 && restMin > 0) {
+        sendLog(`… 작업 간 휴식 ${restMin}분 (차단 회피)`);
+        const until = Date.now() + restMin * 60000;
+        while (Date.now() < until && !currentControl.stopped) {
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+        if (currentControl.stopped) {
+          sendLog(`큐 중단 — 남은 작업 ${jobs.length - i}개 건너뜀.`);
+          break;
+        }
+      }
       sendLog(`▶ 큐 작업: ${jobName} (${i + 1}/${jobs.length})`);
       const runMode = ['full', 'incompleteRecheck', 'incomplete', 'deletedRecheck'].includes(job.runMode) ? job.runMode : 'full';
       const cfg = {
@@ -354,6 +369,14 @@ async function executeQueue() {
         });
         if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
         const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
+        // 1.9.11: 차단으로 중단된 작업은 "완료"로 넘기지 않는다 — 미수집 명시 + 큐 보류.
+        // (차단이 지속되는 상태에서 다음 작업을 이어봐야 또 막혀 헛돈다.)
+        if (summary.blocked) {
+          sendLog(`▶ 큐 작업 중단(차단): ${jobName} — 병원 ${summary.hospSeq || 0}/${summary.hospTotal || 0} · 미수집 ${summary.unvisited || 0}곳 · 갱신 ${summary.updatedCells}`);
+          results.push({ name: jobName, summary, blocked: true });
+          sendLog(`⛔ 차단 지속 — 남은 큐 작업 ${jobs.length - i - 1}개 보류. 잠잠해지면 재실행하세요(미완성만 모드 권장).`);
+          break;
+        }
         sendLog(`▶ 큐 작업 완료: ${jobName} — 갱신 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted}${undelTag} · 오류 ${summary.errors.length}건`);
         results.push({ name: jobName, summary });
         if (summary.stopped) {
@@ -392,7 +415,8 @@ async function executeQueue() {
       });
     }
     const qStopped = currentControl && currentControl.stopped;
-    await finishStatusReporter(qStopped ? '정지' : (doneN === jobs.length ? '완료' : '일부 완료'), { updatedCells: totalUpdated, undeleted: totalUndel, errors: allErrors.length });
+    const qBlocked = results.some((r) => r.blocked); // 1.9.11: 차단 중단은 완료로 위장하지 않음
+    await finishStatusReporter(qStopped ? '정지' : (qBlocked ? '차단 중단' : (doneN === jobs.length ? '완료' : '일부 완료')), { updatedCells: totalUpdated, undeleted: totalUndel, errors: allErrors.length });
     isRunning = false;
     currentControl = null;
     currentRunLogPath = null;

@@ -312,6 +312,8 @@
                 <option value="slow">느림 (차단 잦을 때)</option>
                 <option value="veryslow">매우 느림 (밤 전용)</option>
               </select>
+              <label class="lbl" for="interRestMin" style="margin-left:8px" title="월 작업/큐 작업 사이에 쉬는 시간(분). 요청량을 시간으로 분산해 차단(위험제어) 문턱을 낮춥니다. 0 = 휴식 없음.">작업 간 휴식(분)</label>
+              <input id="interRestMin" type="number" min="0" max="120" step="1" style="flex:0 0 64px; min-width:64px" title="월 작업/큐 작업 사이에 쉬는 시간(분). 0 = 휴식 없음." />
             </div>
             <div class="row">
               <label class="lbl" for="masterSel">마스터 시트</label>
@@ -501,6 +503,7 @@
         $('showBrowser').checked = !!cfg.showBrowser;
         $('runMode').value = cfg.runMode || 'full';
         $('pacingProfile').value = cfg.pacingProfile || 'normal';
+        $('interRestMin').value = cfg.interRestMin != null ? cfg.interRestMin : 3;
         renderMasters(cfg);
         savedTab = cfg.masterTab || '';
         lastCfg = cfg;
@@ -556,6 +559,11 @@
       $('pacingProfile').addEventListener('change', (e) =>
         window.api.saveConfig({ pacingProfile: e.target.value })
       );
+      $('interRestMin').addEventListener('change', (e) => {
+        const v = Math.max(0, Math.min(120, parseInt(e.target.value, 10) || 0));
+        e.target.value = v;
+        window.api.saveConfig({ interRestMin: v });
+      });
       $('runMode').addEventListener('change', (e) =>
         window.api.saveConfig({ runMode: e.target.value })
       );
