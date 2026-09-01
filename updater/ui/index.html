@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HosMKT 수치 갱신기</title>
+    <style>
+      :root {
+        --bg: #f4f5f7;
+        --surface: #ffffff;
+        --border: #dfe3e8;
+        --text: #1c1e21;
+        --muted: #6b7280;
+        --accent: #2f6fed;
+        --accent-hover: #245bd0;
+        --ok: #1a8754;
+        --warn: #b45309;
+        --radius: 10px;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        margin: 0;
+        font-family: -apple-system, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 14px;
+        line-height: 1.5;
+        display: flex;
+        flex-direction: column;
+      }
+      main {
+        width: 100%;
+        margin: 0 auto;
+        padding: 14px 16px 16px;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
+
+      /* 상단 바 */
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+      .topbar h1 { font-size: 18px; margin: 0; }
+
+      /* 탭 */
+      .tabbar { display: flex; gap: 6px; margin-bottom: 12px; }
+      .tabbar button {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        border-radius: 8px 8px 0 0;
+        border-bottom: none;
+        padding: 8px 16px;
+        font-size: 13px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+      }
+      .tabbar button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+      .tab-panel { display: none; }
+      .tab-panel.active { display: block; }
+
+      section {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 14px;
+        margin-bottom: 12px;
+      }
+      .grid { display: flex; flex-direction: column; gap: 10px; }
+      .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      label { font-weight: 500; }
+      label.lbl { min-width: 96px; }
+      input[type="text"], input[type="time"] {
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 7px 9px;
+        font-size: 13px;
+        font-family: inherit;
+        flex: 1;
+        min-width: 120px;
+      }
+      input[type="text"]:focus, input[type="time"]:focus { outline: 2px solid var(--accent); border-color: transparent; }
+      select {
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 7px 9px;
+        font-size: 13px;
+        font-family: inherit;
+        background: var(--surface);
+        min-width: 200px;
+      }
+      select:focus { outline: 2px solid var(--accent); border-color: transparent; }
+      button {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        border-radius: 6px;
+        padding: 7px 14px;
+        font-size: 13px;
+        font-family: inherit;
+        cursor: pointer;
+        transition: background 120ms, border-color 120ms;
+      }
+      button:hover { background: #f0f2f5; }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+      button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+      #runBtn { padding: 10px 22px; font-size: 15px; font-weight: 600; }
+      .run-controls { display: flex; gap: 8px; align-items: center; }
+      #stopBtn { padding: 10px 18px; font-size: 14px; font-weight: 600; }
+      button.danger { color: #c0392b; border-color: #c0392b; }
+      button.danger:hover:not(:disabled) { background: #fbecea; }
+      .path { font-size: 12px; color: var(--muted); word-break: break-all; }
+      .email { font-size: 12px; color: var(--ok); word-break: break-all; flex-basis: 100%; }
+      .email b { color: var(--text); }
+      .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+      .switch { display: flex; align-items: center; gap: 6px; font-weight: 500; }
+      .link { color: var(--accent); text-decoration: underline; cursor: pointer; }
+
+      /* 병원 선택 */
+      #hospitalList { display: flex; flex-wrap: wrap; gap: 6px 14px; flex-basis: 100%; margin-top: 4px; }
+      #hospitalList label { display: inline-flex; align-items: center; gap: 5px; font-weight: 400; }
+      #hospitalList label.disabled { color: var(--muted); }
+      #toggleAllHosp { padding: 3px 10px; font-size: 12px; }
+
+      /* 관리 사이트 칩 */
+      .site-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 6px 12px;
+      }
+      .chip .chip-name { font-weight: 500; }
+      .chip button { padding: 2px 8px; font-size: 12px; border-radius: 999px; }
+      .chip button.del { color: var(--warn); border-color: transparent; padding: 2px 6px; }
+
+      /* 로그 (상시 노출) */
+      #logSection {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        margin-bottom: 0;
+      }
+      .log-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+      #logSection h2 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+      #clearLogBtn { padding: 3px 10px; font-size: 12px; }
+      .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; }
+      .summary span b { font-size: 16px; }
+      #log {
+        background: #1e2127;
+        color: #d4d8de;
+        border-radius: 6px;
+        padding: 12px;
+        flex: 1;
+        min-height: 120px;
+        overflow-y: auto;
+        font-family: "SF Mono", Menlo, Consolas, monospace;
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="topbar">
+        <h1>HosMKT 수치 갱신기</h1>
+        <div class="run-controls">
+          <button id="runBtn" class="primary" disabled>지금 실행</button>
+          <button id="stopBtn" class="danger" style="display:none">정지</button>
+        </div>
+      </div>
+
+      <div class="tabbar">
+        <button id="tabBtnSettings" class="active" data-tab="settings">설정</button>
+        <button id="tabBtnLogin" data-tab="login">관리 사이트</button>
+      </div>
+
+      <!-- 설정 탭 -->
+      <div class="tab-panel active" id="panel-settings">
+        <section>
+          <div class="grid">
+            <div class="row">
+              <label class="lbl" for="scheduleTime">실행 시각</label>
+              <input type="time" id="scheduleTime" style="flex:0 0 auto; min-width:auto" />
+              <label class="switch"><input type="checkbox" id="scheduleEnabled" /> 자동 실행</label>
+              <label class="switch"><input type="checkbox" id="showBrowser" /> 브라우저 표시</label>
+            </div>
+            <div class="row">
+              <label class="lbl" for="runMode">실행 범위</label>
+              <select id="runMode" style="flex:0 0 auto; min-width:auto">
+                <option value="full">전체(모든 행 최신화)</option>
+                <option value="incompleteRecheck">미완 + 삭제 재검증</option>
+                <option value="incomplete">미완성 행만</option>
+              </select>
+            </div>
+            <div class="row">
+              <label class="lbl" for="masterSheetId">마스터 시트 ID</label>
+              <input type="text" id="masterSheetId" />
+              <button id="loadTabs">탭 불러오기</button>
+            </div>
+            <div class="row">
+              <label class="lbl" for="masterTab">대상 탭</label>
+              <select id="masterTab">
+                <option value="" disabled selected>탭 선택…</option>
+                <option value="auto">자동(현재 월)</option>
+              </select>
+            </div>
+            <div class="row">
+              <label class="lbl">병원 선택</label>
+              <button id="loadHospitals">병원 불러오기</button>
+              <button id="toggleAllHosp" style="display:none">전체 해제</button>
+              <div id="hospitalList"></div>
+            </div>
+            <div class="row">
+              <label class="lbl">서비스 계정 키</label>
+              <button id="pickKey">파일 선택…</button>
+              <span class="path" id="keyPath">선택된 파일 없음</span>
+              <a class="link" id="keyHelpLink">키 발급 안내</a>
+              <span class="email" id="clientEmail"></span>
+            </div>
+          </div>
+          <div class="hint">마스터·병원 시트 모두에 위 이메일을 편집자로 공유하세요. 변경 즉시 저장됩니다.</div>
+        </section>
+      </div>
+
+      <!-- 관리 사이트 탭 -->
+      <div class="tab-panel" id="panel-login">
+        <section>
+          <div class="hint" style="margin-top:0; margin-bottom:12px">로그인 불필요 — 게스트로 공개 수치를 수집합니다. 목록에 없는 사이트의 링크는 수집하지 않고 넘어갑니다.</div>
+          <div class="site-chips" id="loginSites"></div>
+          <div class="row" style="margin-top:12px">
+            <button id="addXhsBtn">＋ 샤오홍슈</button>
+            <button id="addDouyinBtn">＋ 도우인</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input type="text" id="newSiteName" placeholder="이름" style="flex:0 0 120px; min-width:100px" />
+            <input type="text" id="newSiteUrl" placeholder="URL (https://...)" />
+            <button id="addSiteBtn">추가</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- 로그 (탭 무관 상시) -->
+      <section id="logSection">
+        <div class="log-head">
+          <h2>로그</h2>
+          <button id="clearLogBtn">로그 지우기</button>
+        </div>
+        <div class="summary" id="summary"></div>
+        <div id="log"></div>
+      </section>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const logEl = $('log');
+
+      function appendLog(line) {
+        logEl.textContent += line + '\n';
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      // 저장된 대상 탭 값: '' | 'auto' | 탭명
+      let savedTab = '';
+
+      // ---------- 탭 전환 ----------
+      document.querySelectorAll('.tabbar button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.tab;
+          document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b === btn));
+          $('panel-settings').classList.toggle('active', target === 'settings');
+          $('panel-login').classList.toggle('active', target === 'login');
+        });
+      });
+
+      // ---------- 실행 버튼 활성화 ----------
+      function syncRunEnabled() {
+        $('runBtn').disabled = !savedTab;
+      }
+
+      async function loadCfg() {
+        const cfg = await window.api.getConfig();
+        $('scheduleTime').value = cfg.scheduleTime;
+        $('scheduleEnabled').checked = !!cfg.scheduleEnabled;
+        $('showBrowser').checked = !!cfg.showBrowser;
+        $('runMode').value = cfg.runMode || 'full';
+        $('masterSheetId').value = cfg.masterSheetId;
+        savedTab = cfg.masterTab || '';
+        $('keyPath').textContent = cfg.serviceKeyPath || '선택된 파일 없음';
+        $('clientEmail').innerHTML = cfg.clientEmail ? '공유 대상: <b>' + cfg.clientEmail + '</b>' : '';
+        syncRunEnabled();
+      }
+
+      // 탭 목록으로 select 채우기. 고정 옵션(placeholder + 자동) 유지, 불러온 탭 추가.
+      // 저장된 masterTab('auto' 또는 탭명)이면 선택, 아니면 placeholder 유지.
+      function fillTabs(tabs) {
+        const sel = $('masterTab');
+        sel.innerHTML =
+          '<option value="" disabled>탭 선택…</option>' +
+          '<option value="auto">자동(현재 월)</option>';
+        for (const t of tabs) {
+          const opt = document.createElement('option');
+          opt.value = t;
+          opt.textContent = t;
+          sel.appendChild(opt);
+        }
+        const canSelect = savedTab === 'auto' || tabs.includes(savedTab);
+        sel.value = canSelect ? savedTab : '';
+        if (!canSelect) savedTab = '';
+        syncRunEnabled();
+      }
+
+      $('scheduleTime').addEventListener('change', (e) =>
+        window.api.saveConfig({ scheduleTime: e.target.value })
+      );
+      $('scheduleEnabled').addEventListener('change', (e) =>
+        window.api.saveConfig({ scheduleEnabled: e.target.checked })
+      );
+      $('runMode').addEventListener('change', (e) =>
+        window.api.saveConfig({ runMode: e.target.value })
+      );
+      $('showBrowser').addEventListener('change', (e) =>
+        window.api.saveConfig({ showBrowser: e.target.checked })
+      );
+      $('masterSheetId').addEventListener('change', (e) =>
+        window.api.saveConfig({ masterSheetId: e.target.value.trim() })
+      );
+
+      $('masterTab').addEventListener('change', (e) => {
+        savedTab = e.target.value;
+        window.api.saveConfig({ masterTab: savedTab });
+        // 탭이 바뀌면 이전 탭 기준 병원 선택 목록은 무효 — 그대로 실행하면
+        // 새 탭 병원 전체가 [선택 제외]로 조용히 스킵될 수 있음.
+        if (hospitalsLoaded) {
+          $('hospitalList').innerHTML = '';
+          hospitalsLoaded = false;
+          $('toggleAllHosp').style.display = 'none';
+          appendLog('대상 탭 변경됨 — 병원 목록을 다시 불러오세요.');
+        }
+        syncRunEnabled();
+      });
+
+      async function fetchTabs(showLog) {
+        const res = await window.api.listMasterTabs();
+        if (res.error) {
+          if (showLog) appendLog('[탭 불러오기 실패] ' + res.error);
+          return;
+        }
+        fillTabs(res.tabs || []);
+        if (showLog) appendLog('탭 ' + (res.tabs || []).length + '개 불러옴.');
+      }
+
+      $('loadTabs').addEventListener('click', async () => {
+        const btn = $('loadTabs');
+        btn.disabled = true;
+        btn.textContent = '불러오는 중…';
+        try {
+          await fetchTabs(true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '탭 불러오기';
+        }
+      });
+
+      $('pickKey').addEventListener('click', async () => {
+        const res = await window.api.pickServiceKey();
+        if (res) {
+          $('keyPath').textContent = res.serviceKeyPath;
+          $('clientEmail').innerHTML = res.clientEmail ? '공유 대상: <b>' + res.clientEmail + '</b>' : '';
+        }
+      });
+
+      // ---------- 병원 선택 ----------
+      let hospitalsLoaded = false; // 목록 불러온 적 있는지
+
+      function renderHospitals(hospitals) {
+        const list = $('hospitalList');
+        list.innerHTML = '';
+        for (const h of hospitals) {
+          const label = document.createElement('label');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.className = 'hosp-cb';
+          cb.value = h.name;
+          if (h.note) {
+            cb.disabled = true;
+            label.classList.add('disabled');
+          } else {
+            cb.checked = true;
+          }
+          label.appendChild(cb);
+          label.append(' ' + h.name + (h.note ? ` (비고: ${h.note})` : ''));
+          list.appendChild(label);
+        }
+        hospitalsLoaded = true;
+        $('toggleAllHosp').style.display = hospitals.length ? '' : 'none';
+      }
+
+      $('loadHospitals').addEventListener('click', async () => {
+        const btn = $('loadHospitals');
+        btn.disabled = true;
+        btn.textContent = '불러오는 중…';
+        try {
+          const res = await window.api.listHospitals();
+          if (res.error) {
+            appendLog('[병원 불러오기 실패] ' + res.error);
+            return;
+          }
+          renderHospitals(res.hospitals || []);
+          appendLog('병원 ' + (res.hospitals || []).length + '곳 불러옴.');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '병원 불러오기';
+        }
+      });
+
+      $('toggleAllHosp').addEventListener('click', () => {
+        const boxes = [...document.querySelectorAll('.hosp-cb:not(:disabled)')];
+        const allChecked = boxes.every((b) => b.checked);
+        boxes.forEach((b) => (b.checked = !allChecked));
+        $('toggleAllHosp').textContent = allChecked ? '전체 선택' : '전체 해제';
+      });
+
+      // 실행 대상: 목록 미로드 또는 전부 체크면 null(전체), 일부만 체크면 이름 배열.
+      function selectedHospitals() {
+        if (!hospitalsLoaded) return null;
+        const boxes = [...document.querySelectorAll('.hosp-cb:not(:disabled)')];
+        const checked = boxes.filter((b) => b.checked).map((b) => b.value);
+        if (!boxes.length || checked.length === boxes.length) return null;
+        return checked;
+      }
+
+      $('keyHelpLink').addEventListener('click', () =>
+        window.api.openExternal('https://cloud.google.com/iam/docs/keys-create-delete?hl=ko')
+      );
+
+      // ---------- 관리 사이트 ----------
+      async function renderLoginSites() {
+        const cfg = await window.api.getConfig();
+        const sites = cfg.loginSites || [];
+        const container = $('loginSites');
+        container.innerHTML = '';
+        if (!sites.length) {
+          const empty = document.createElement('div');
+          empty.className = 'hint';
+          empty.style.marginTop = '0';
+          empty.textContent = '관리할 사이트를 추가하세요. 목록에 없는 사이트의 링크는 수집하지 않고 넘어갑니다.';
+          container.appendChild(empty);
+          return;
+        }
+        for (const site of sites) {
+          const chip = document.createElement('div');
+          chip.className = 'chip';
+
+          const name = document.createElement('span');
+          name.className = 'chip-name';
+          name.textContent = site.name;
+          chip.appendChild(name);
+
+          const delBtn = document.createElement('button');
+          delBtn.className = 'del';
+          delBtn.textContent = '✕';
+          delBtn.title = '삭제';
+          delBtn.addEventListener('click', async () => {
+            const res = await window.api.removeLoginSite(site.id);
+            if (res && res.error) appendLog('[사이트 삭제 실패] ' + res.error);
+            else renderLoginSites();
+          });
+          chip.appendChild(delBtn);
+
+          container.appendChild(chip);
+        }
+      }
+
+      $('addSiteBtn').addEventListener('click', async () => {
+        const name = $('newSiteName').value.trim();
+        const url = $('newSiteUrl').value.trim();
+        const res = await window.api.addLoginSite({ name, url });
+        if (res && res.error) {
+          appendLog('[사이트 추가 실패] ' + res.error);
+        } else {
+          $('newSiteName').value = '';
+          $('newSiteUrl').value = '';
+          renderLoginSites();
+        }
+      });
+
+      // 빠른 추가: 프리셋 name/url로 add-login-site 호출.
+      async function quickAddSite(name, url) {
+        const res = await window.api.addLoginSite({ name, url });
+        if (res && res.error) appendLog('[사이트 추가 실패] ' + res.error);
+        else renderLoginSites();
+      }
+      $('addXhsBtn').addEventListener('click', () =>
+        quickAddSite('샤오홍슈', 'https://www.xiaohongshu.com')
+      );
+      $('addDouyinBtn').addEventListener('click', () =>
+        quickAddSite('도우인', 'https://www.douyin.com')
+      );
+
+      $('runBtn').addEventListener('click', async () => {
+        $('summary').textContent = '';
+        await window.api.runNow({ only: selectedHospitals() });
+      });
+
+      $('stopBtn').addEventListener('click', () => window.api.stopRun());
+
+      // 로그 지우기: 현재 로그를 백업 후 화면 비움. 실행 중 눌러도 이후 로그는 계속 쌓임.
+      $('clearLogBtn').addEventListener('click', async () => {
+        const res = await window.api.clearLog(logEl.textContent);
+        if (res && res.ok) {
+          logEl.textContent = '';
+          appendLog('로그를 백업 후 지웠습니다.');
+        } else {
+          appendLog('[로그 지우기 실패] ' + ((res && res.error) || '알 수 없는 오류'));
+        }
+      });
+
+      // 이전 세션 로그: 로그 영역 상단에 구분선과 함께 먼저 표시(현재 세션 로그가 이어짐)
+      window.api.onLogHistory((lines) => {
+        if (!lines || !lines.length) return;
+        const prev = logEl.textContent;
+        logEl.textContent =
+          '── 이전 로그 ──\n' + lines.join('\n') + '\n── 현재 세션 ──\n' + prev;
+        logEl.scrollTop = logEl.scrollHeight;
+      });
+
+      window.api.onLog(appendLog);
+      window.api.onRunState((state) => {
+        const running = !!(state && state.running);
+        if (running) {
+          $('runBtn').style.display = 'none';
+          $('stopBtn').style.display = '';
+        } else {
+          $('stopBtn').style.display = 'none';
+          $('runBtn').style.display = '';
+          $('runBtn').textContent = '지금 실행';
+          syncRunEnabled();
+        }
+      });
+      window.api.onRunSummary((s) => {
+        $('summary').innerHTML =
+          '<span>병원 <b>' + s.hospitals + '</b></span>' +
+          '<span>갱신 셀 <b>' + s.updatedCells + '</b></span>' +
+          '<span>신규 삭제 <b>' + s.newDeleted + '</b></span>' +
+          '<span>dead <b>' + s.deadRows + '</b></span>' +
+          '<span>스킵 <b>' + s.skipped + '</b></span>' +
+          '<span>오류 <b>' + s.errors.length + '</b></span>';
+      });
+
+      // 시작: 설정 로드 → 탭 자동 불러오기(키·마스터ID 기본값 존재)
+      (async () => {
+        await loadCfg();
+        await fetchTabs(false);
+      })();
+      renderLoginSites();
+    </script>
+  </body>
+</html>

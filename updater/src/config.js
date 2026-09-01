@@ -1,0 +1,78 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+// 빠른 추가용 프리셋. 이 host에 매칭되는 URL로 관리 대상 사이트를 추가하면 수집 창과
+// 같은 partition을 쓰도록 고정 — partition이 관리 대상 판정(managedXhs/managedDouyin) 기준.
+const PRESET_SITES = [
+  { id: 'xhs', name: '샤오홍슈', url: 'https://www.xiaohongshu.com', partition: 'persist:xhs', cookieName: 'web_session', hosts: ['xiaohongshu.com', 'xhslink.com', 'rednote.com'] },
+  { id: 'douyin', name: '도우인', url: 'https://www.douyin.com', partition: 'persist:douyin', cookieName: 'sessionid', hosts: ['douyin.com'] },
+];
+
+const DEFAULTS = {
+  scheduleTime: '09:00',
+  scheduleEnabled: true,
+  masterSheetId: '17kM5Y8pDEsbfOfx_06labexKV2-13CzhrF2FKfAsjYk',
+  masterTab: '', // 빈 값 = 현재 월 탭 자동
+  // 맥: 개발용 하드코딩 경로. 윈도우: 빈 값 → 사용자가 UI 파일선택으로 지정.
+  serviceKeyPath: process.platform === 'darwin' ? '/Users/user/Workspace/HosMKT/hosmkt-updater/hosmkt-service.json' : '',
+  showBrowser: true,
+  runMode: 'full', // 실행 스코프: 'full'(전체) | 'incompleteRecheck'(미완+삭제재검) | 'incomplete'(미완성만)
+  loginSites: [], // 관리 대상 사이트(키명은 저장 파일 호환 위해 유지). 비어 있으면 수집할 대상이 없음.
+};
+
+// ponytail: electron require를 함수 안으로 미뤄 plain node에서도 로드 가능
+function configPath() {
+  const { app } = require('electron');
+  return path.join(app.getPath('userData'), 'config.json');
+}
+
+// DEFAULTS 병합: 저장 config에 falsy serviceKeyPath가 있으면 기본 경로로 폴백.
+function mergeDefaults(saved) {
+  const merged = { ...DEFAULTS, ...saved };
+  if (!merged.serviceKeyPath) merged.serviceKeyPath = DEFAULTS.serviceKeyPath;
+  if (!Array.isArray(merged.loginSites)) merged.loginSites = [];
+  return merged;
+}
+
+function loadConfig() {
+  try {
+    const raw = fs.readFileSync(configPath(), 'utf8');
+    return mergeDefaults(JSON.parse(raw));
+  } catch (e) {
+    // 파일 없음/파손 → 기본값. 손상 시 다음 저장에서 덮어씀.
+    return { ...DEFAULTS };
+  }
+}
+
+function saveConfig(patch) {
+  const next = { ...loadConfig(), ...patch };
+  // 원자적 쓰기: 도중 크래시로 config.json이 잘려 loginSites 등이 통째로 초기화되는 것 방지
+  const p = configPath();
+  const tmp = p + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+  fs.renameSync(tmp, p);
+  return next;
+}
+
+module.exports = { DEFAULTS, PRESET_SITES, loadConfig, saveConfig, configPath, mergeDefaults };
+
+// ---------- 셀프테스트 ----------
+if (require.main === module) {
+  const assert = require('assert');
+
+  // loginSites 없음 → 빈 목록(복원 없음)
+  const a = mergeDefaults({});
+  assert.deepStrictEqual(a.loginSites, []);
+
+  // 저장본 그대로 유지, 보충/복원 없음
+  const b = mergeDefaults({ loginSites: [{ id: 'foo', name: 'Foo', url: 'https://foo.com', partition: 'persist:site-foo' }] });
+  assert.deepStrictEqual(b.loginSites.map((s) => s.id), ['foo']);
+
+  // loginSites가 배열이 아니면 빈 배열로 정규화
+  const c = mergeDefaults({ loginSites: null });
+  assert.deepStrictEqual(c.loginSites, []);
+
+  console.log('config.js 셀프테스트 통과');
+}

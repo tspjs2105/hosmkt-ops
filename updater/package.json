@@ -1,0 +1,12 @@
+{
+  "name": "hosmkt-updater",
+  "version": "1.4.0",
+  "description": "병원 마케팅 시트 라이브 수치 자동 갱신기 (샤오홍슈)",
+  "main": "main.js",
+  "author": "",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "googleapis": "^144.0.0",
+    "node-cron": "^3.0.3"
+  }
+}

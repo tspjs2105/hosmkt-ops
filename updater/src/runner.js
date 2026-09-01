@@ -1,0 +1,942 @@
+'use strict';
+
+// 전체 오케스트레이션: 마스터 → 병원별 → 탭별 → 행별 수집·갱신.
+// 병원/행 단위 try-catch로 하나 실패해도 계속.
+
+const S = require('./sheets');
+const C = require('./collector');
+
+// 게스트 예방적 신원 회전: N게시물마다 새 세션+UA로 갈아 소프트 per-세션 한도를 미리 푼다.
+const XHS_ROTATE_EVERY = 20;
+
+// 반응형 신원 교체: 튕김(dead/login)은 세션 스로틀이 대부분 → 새 신원으로 같은 링크를 재수집.
+const STICKY_FAIL_LIMIT = 4; // 새 세션으로도 이만큼 연속 실패하면 클러스터 → 쿨다운(rotation 폭주 방지)
+
+// 타겟 재시도(retryList/수동)용 최종 스윕 라운드. 각 라운드 시작 시 새 세션을 확보해 재수집.
+const FINAL_SWEEP_MAX_ROUNDS = 3;
+
+function stopErr() {
+  const e = new Error('사용자 정지됨.');
+  e.code = 'STOPPED';
+  return e;
+}
+
+// 게스트 스티키 차단 확정 → 작업 중단(헛대기 방지). STOPPED처럼 상위로 전파.
+function blockedErr() {
+  const e = new Error('샤오홍슈 위험제어(연속 차단) — 작업 중단.');
+  e.code = 'XHS_BLOCKED';
+  return e;
+}
+
+// 병원/행 단위 catch에서 삼키면 안 되는 치명 오류(정지/스티키 차단).
+function isFatal(err) {
+  return !!(err && (err.code === 'STOPPED' || err.code === 'XHS_BLOCKED'));
+}
+
+// 정지 요청 확인. control = { stopped }.
+async function gate(control) {
+  if (control && control.stopped) throw stopErr();
+}
+
+// 정지에 반응하는 긴 대기(쿨다운용). 1초 단위로 쪼개 정지를 확인.
+async function gatedSleep(ms, control) {
+  let left = ms;
+  while (left > 0) {
+    await gate(control); // 정지 시 throw
+    const chunk = Math.min(1000, left);
+    await C.sleep(chunk);
+    left -= chunk;
+  }
+}
+
+// 도우인 봇 퍼즐 감지 시 수집 창을 띄우고 사용자가 직접 풀기를 폴링 대기.
+// 해결되면 true, timeoutMs 초과면 false. 자동 풀이/우회 없음(감지·대기만). 5초 간격, gate로 정지 반응.
+async function waitDouyinPuzzle(win, { emit, notify, control, timeoutMs }) {
+  try { win.show(); } catch (_) { /* show 실패 무시 */ }
+  emit(`    ⚠ 도우인 봇 퍼즐 감지 — 수집 창에서 직접 풀어주세요(최대 ${Math.round(timeoutMs / 60000)}분 대기)`);
+  if (typeof notify === 'function') notify('도우인 퍼즐 해결 필요', '수집 창에서 봇 확인 퍼즐을 풀어주세요.');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await gatedSleep(5000, control); // 5초 대기(정지 반응)
+    // 사용자가 창을 닫음 = "도우인 건너뛰기" 의사 → 대기 중단(무한 대기 방지).
+    if (win.isDestroyed()) {
+      emit('    도우인 창이 닫힘 — 퍼즐 대기 중단(도우인 건너뜀).');
+      return false;
+    }
+    if (!(await C.douyinPuzzlePresent(win))) return true;
+  }
+  return false;
+}
+
+// 수집상태 '차단' 스탬프 기입(실패/확인불가/도우인 차단). markDeleted 행은 호출 안 함(삭제날짜가 권위).
+// full 모드는 탭 진입 시 열을 비운 뒤라 grid 값이 낡음 → 항상 기입. 재시도 경로(grid 재로드)에선
+// 이미 오늘 '차단' 스탬프면 재기입 생략.
+async function stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode }) {
+  if (cols.collectedAt === -1) return;
+  if (mode !== 'full') {
+    const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
+    if (existing.startsWith('차단') && existing.includes(today)) return;
+  }
+  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `차단 ${S.nowStamp()}`);
+}
+
+// 삭제 확정 처리: 삭제날짜 열이 있고 비었으면 오늘 날짜 기입(수치는 유지). 공용.
+async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid }) {
+  summary.deadRows++;
+  const dateVal = S.decideDeletedDate(cols.deleted, (row[cols.deleted] && row[cols.deleted].value) || '', today);
+  if (dateVal !== null) {
+    await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, dateVal);
+    summary.newDeleted++;
+    emit(`    [삭제확인] [${hospName}] ${tab}!${rowNum} (${pid}) → 삭제날짜 ${dateVal}`);
+  } else {
+    emit(`    [삭제확인] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지`);
+  }
+}
+
+// log(msg) 콜백으로 진행 상황 append.
+// resume=true면 journal.completed에 있는 병원명은 건너뜀. journal은 { loadProgress, saveProgress, clearProgress } 형태.
+// control={stopped}로 실행 중 정지 제어(선택).
+// notify(title,body): OS 알림 콜백(선택). lastDouyinUrl: 지난 실행 마지막 성공 도우인 URL(선택) — 시작 퍼즐 게이트용.
+// only=[병원명...](수동 선택 수집)이면 목록에 없는 병원은 건너뜀. null/빈배열이면 전체.
+// retryList=[{spreadsheetId,tab,r,hospName}...] 주어지면 병원 루프를 건너뛰고 그 행들만 재처리
+//   (전체 완주 후 저장한 '실패 행'만 타겟 재시도 — 이미 된 행 재스캔 방지).
+// unresolvedPath 주어지면 실행 끝에 최종 미해결(summary.retryRows)을 그 JSON 파일에 저장.
+async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null }) {
+  const emit = typeof log === 'function' ? log : () => {};
+  const summary = {
+    hospitals: 0,
+    updatedCells: 0,
+    newDeleted: 0,
+    deadRows: 0,
+    skipped: 0,
+    offTarget: 0,
+    resumedSkip: 0,
+    errors: [],
+    retryRows: [], // 게스트 튕김으로 확인불가 처리된 xhs 행 — 시간차 재시도 대상
+    unresolved: 0, // 모든 재시도(시트 라이트 + 최종 스윕) 후에도 남은 미해결 튕김 행 수
+    freshFailStreak: 0, // 새 세션(신원 교체)으로도 연속 튕긴 횟수 — 임계 도달 시 클러스터 쿨다운
+    clusterCooldowns: 0, // 튕김 클러스터 쿨다운 횟수 — 3회에도 카나리 안 열리면 실제 차단
+    runMode, // 'full' | 'incompleteRecheck' | 'incomplete' — 실행 스코프
+    undeleted: 0, // 재검증에서 오삭제로 밝혀져 삭제날짜를 지운 행 수
+    stopped: false,
+    blocked: false, // 게스트 스티키 차단으로 중단됐는지
+    lastDouyinUrl: lastDouyinUrl || null, // 마지막 성공 도우인 게시물 URL(성공 없으면 입력값 유지)
+    douyinBlocked: false, // 도우인 봇 퍼즐로 차단됐는지
+  };
+
+  if (!config.serviceKeyPath) {
+    throw new Error('서비스 계정 키 파일이 설정되지 않았습니다.');
+  }
+
+  // 관리 대상 판정 — partition 기준(가장 견고). 사이트가 하나도 없으면 수집할 게 없음.
+  const sites = Array.isArray(config.loginSites) ? config.loginSites : [];
+  if (!sites.length) {
+    const e = new Error('관리 대상 사이트가 없습니다 — 관리 사이트에서 사이트를 추가하세요.');
+    e.code = 'NO_SITES';
+    throw e;
+  }
+  const managedXhs = sites.some((s) => s && s.partition === 'persist:xhs');
+  const managedDouyin = sites.some((s) => s && s.partition === 'persist:douyin');
+
+  // 게스트 모드가 유일 경로: 로그인 없이 공개 수치(좋아요/저장/댓글/팔로워)를 수집한다.
+  // 워밍업으로 익명 쿠키를 확보하고, 튕김(세션 스로틀)은 반응형 신원 교체로 즉시 복구한다.
+  emit('게스트 모드로 공개 수치 수집(로그인 불필요).');
+
+  // 2. Sheets 클라이언트
+  const { sheets } = S.makeSheetsClient(config.serviceKeyPath);
+
+  // 3. 마스터 병원 목록 (설정 탭 또는 현재 월 탭)
+  const monthTab = config.masterTab && config.masterTab !== 'auto' ? config.masterTab : S.currentMonthTabName();
+  emit(`마스터 시트 '${monthTab}' 탭에서 병원 목록 읽는 중...`);
+  const hospitals = await S.getMasterHospitals(sheets, config.masterSheetId, monthTab);
+  emit(`병원 ${hospitals.length}곳 발견.`);
+
+  const managed = { xhs: managedXhs, douyin: managedDouyin };
+  // 수집 창 홀더. 관리 중인 사이트만 창을 생성하고 runner가 소유한다(finally에서 정리).
+  // 실행 중 사용자가 창을 닫아도 ensure*()가 새 창을 만들어 수집을 이어간다.
+  // 현재 게스트 신원. 신원 교체(rotateXhs) 때 인메모리 파티션과 UA를 함께 바꿔 지문 일관성을 유지한다.
+  const initialXhsUa = C.pickChromeUa();
+  const initialXhsPartition = C.nextXhsPartition();
+  const wins = {
+    xhsUa: initialXhsUa,
+    xhsPartition: initialXhsPartition,
+    xhs: managedXhs ? C.makeCollectorWindow({ show: config.showBrowser, partition: initialXhsPartition, ua: initialXhsUa }) : null,
+    douyin: null, // 지연 생성(ensureDouyin) — 도우인 링크 없는 병원/탭에선 아예 안 만든다.
+    ensureXhs() {
+      if (!managedXhs) return null;
+      if (!this.xhs || this.xhs.isDestroyed()) {
+        emit('수집 창이 닫힘 — 새 창을 열어 계속합니다.');
+        this.xhs = C.makeCollectorWindow({ show: config.showBrowser, partition: this.xhsPartition, ua: this.xhsUa });
+      }
+      return this.xhs;
+    },
+    ensureDouyin() {
+      if (!managedDouyin) return null;
+      if (!this.douyin || this.douyin.isDestroyed()) {
+        this.douyin = C.makeCollectorWindow({ show: config.showBrowser, partition: C.DOUYIN_PARTITION });
+      }
+      return this.douyin;
+    },
+    // 도우인 창 닫기: 영상 오디오/렌더러 힙 해제. 다음 탭이 도우인 아닐 때 호출 → xhs 탭 도는 내내
+    // 도우인 영상 소리가 나던 문제 제거. 다음 도우인 링크에서 ensureDouyin이 다시 만든다(워밍업 불필요).
+    closeDouyin() {
+      if (this.douyin && !this.douyin.isDestroyed()) {
+        try { this.douyin.destroy(); } catch (_) { /* 무시 */ }
+      }
+      this.douyin = null;
+    },
+    // 삭제 확정용 모바일 UA 창(지연 생성). 데스크톱 게스트 튕김만으론 삭제/제한을 못 가르므로
+    // 모바일 웹의 명시적 /404로 최종 확정한다. 사용 빈도 낮아 재생성 불필요.
+    mobile: null,
+    ensureMobile() {
+      if (!this.mobile || this.mobile.isDestroyed()) this.mobile = C.makeMobileWindow();
+      return this.mobile;
+    },
+    // 게스트 신원 교체: 새 인메모리 파티션+UA로 새 창을 먼저 만들고 warmup한 뒤 옛 창을 destroy.
+    // (create-후-destroy 필수 — destroy-먼저면 GPU 비활성 환경에서 새 창 GL 컨텍스트가 깨져 warmup 무한 정지)
+    // 스토리지 초기화 API는 직후 warmup을 멈추므로 쓰지 않는다 — 매번 새 인메모리 파티션(창 파괴 시 세션 폐기).
+    async rotateXhs() {
+      if (!managedXhs) return;
+      const oldWin = this.xhs;
+      this.xhsPartition = C.nextXhsPartition();
+      this.xhsUa = C.pickChromeUa();
+      const nw = C.makeCollectorWindow({ show: config.showBrowser, partition: this.xhsPartition, ua: this.xhsUa });
+      try { await C.warmupXhs(nw); } catch (_) { /* 워밍업 실패는 수집에 영향 없음 */ }
+      this.xhs = nw;
+      if (oldWin && !oldWin.isDestroyed()) { try { oldWin.destroy(); } catch (_) {} }
+    },
+    // 도우인 수집창 재생성: 영상 페이지가 무거워 렌더러 힙이 크게 쌓인다. xhs와 동일하게
+    // 창 destroy → 새 창.
+    recycleDouyin() {
+      if (!managedDouyin || !this.douyin || this.douyin.isDestroyed()) return;
+      const old = this.douyin;
+      try {
+        old.destroy();
+      } catch (_) {
+        /* destroy 실패는 무시 */
+      }
+      this.douyin = C.makeCollectorWindow({ show: config.showBrowser, partition: C.DOUYIN_PARTITION });
+    },
+  };
+  const today = S.todayIso();
+
+  // 탭 필터가 걸린 부분 실행은 병원을 일부 탭만 처리하므로 저널(완료 기록)을 건드리면 안 됨 —
+  // 기록하면 이후 전체 실행의 이어하기에서 그 병원이 통째로 스킵된다.
+  const partialRun = Array.isArray(onlyTabs) && onlyTabs.length > 0;
+  if (partialRun) journal = null;
+
+  // 저널 초기화: resume이면 기존 progress의 completed 이어받기, 아니면 새로 시작.
+  const existing = resume && journal ? journal.loadProgress() : null;
+  const progress = {
+    date: today,
+    tab: monthTab,
+    startedAt: (existing && existing.startedAt) || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    completed: existing && Array.isArray(existing.completed) ? [...existing.completed] : [],
+    finished: false,
+  };
+  if (journal) {
+    if (!resume) journal.clearProgress();
+    journal.saveProgress(progress);
+  }
+  const done = new Set(progress.completed);
+
+  // 작성자 프로필 수집은 run 전체에서 작성자별 1회만(병원 넘어가도 캐시 유지).
+  const authorCache = new Map();
+
+  // 차단 회피: 게시물 직행 전 홈 피드를 먼저 열어 사람 흐름을 흉내낸다.
+  if (managedXhs) {
+    emit('워밍업: 샤오홍슈 피드 여는 중...');
+    try {
+      await C.warmupXhs(wins.ensureXhs());
+    } catch (e) {
+      /* 워밍업 실패는 수집에 영향 없음 */
+    }
+  }
+
+  let stopped = false;
+  try {
+    // 도우인 시작 게이트: 지난 실행의 마지막 성공 도우인 URL을 열어 봇 퍼즐 벽인지 먼저 확인.
+    // 퍼즐이면 창을 띄우고 사용자 해결을 최대 10분 대기(자동 풀이 없음). 미해결이면 도우인 차단 표시.
+    // 로드 실패(퍼즐 아님)는 통과 — 본수집이 판정한다.
+    if (managed.douyin && lastDouyinUrl) {
+      emit('도우인 프리플라이트: 봇 퍼즐 확인 중...');
+      const dwin = wins.ensureDouyin();
+      try { await C.collectDouyinPost(dwin, lastDouyinUrl); } catch (_) { /* 로드 실패는 통과 */ }
+      if (await C.douyinPuzzlePresent(dwin)) {
+        const solved = await waitDouyinPuzzle(dwin, { emit, notify, control, timeoutMs: 600000 });
+        if (!solved) {
+          summary.douyinBlocked = true;
+          emit('도우인 퍼즐 미해결(10분 초과) — 도우인 차단 처리(샤오홍슈는 계속).');
+        } else {
+          emit('도우인 퍼즐 해결됨 — 수집 계속.');
+        }
+      }
+      wins.closeDouyin();
+    }
+
+    if (Array.isArray(retryList) && retryList.length) {
+      // 타겟 재시도 모드: 저장해둔 실패 행만 처리(병원 전체 재스캔 안 함).
+      emit(`타겟 재시도 모드 — 실패 행 ${retryList.length}개만 처리.`);
+      summary.retryRows = retryList.slice();
+      await finalSweep({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
+    } else {
+    for (const hosp of hospitals) {
+      await gate(control); // 병원 시작 전 일시정지/정지 확인
+      if (Array.isArray(only) && only.length && !only.includes(hosp.name)) {
+        emit(`[선택 제외] ${hosp.name}`);
+        continue;
+      }
+      if (resume && done.has(hosp.name)) {
+        emit(`[이어하기 스킵] ${hosp.name}`);
+        summary.resumedSkip++;
+        continue;
+      }
+      if (hosp.note) {
+        emit(`[스킵] ${hosp.name} — 비고: ${hosp.note}`);
+        summary.skipped++;
+        markDone(journal, progress, done, hosp.name);
+        continue;
+      }
+      summary.hospitals++;
+      try {
+        await processHospital({ sheets, wins, hosp, today, emit, summary, control, managed, authorCache, onlyTabs, notify });
+        // 성공한 병원만 완료로 기록 — 실패 병원을 완료 처리하면
+        // 일시 오류(네트워크/권한)가 그날 내내 이어하기 스킵으로 굳어진다.
+        markDone(journal, progress, done, hosp.name);
+        // (자동 재시도 없음 — 튕김은 processRow에서 신원 교체 1회로 즉시 판정: 복구/삭제/보류)
+      } catch (err) {
+        if (isFatal(err)) throw err;
+        const msg = err && err.message ? err.message : String(err);
+        if (err && err.code === 403) {
+          const { clientEmail } = S.makeSheetsClient(config.serviceKeyPath);
+          emit(`[스킵] ${hosp.name} — 편집자 공유 필요: ${clientEmail}`);
+        } else {
+          emit(`[오류] ${hosp.name} — ${msg}`);
+        }
+        summary.errors.push(`${hosp.name}: ${msg}`);
+      }
+    }
+    // (자동 최종 스윕 없음 — 규칙 C: 튕김은 행 단위로 즉시 판정. 재시도 큐 미사용)
+    }
+  } catch (err) {
+    if (err && err.code === 'XHS_BLOCKED') {
+      // 스티키 차단 — 재시도도 튕길 것이므로 생략하고 부분 결과 반환.
+      summary.blocked = true;
+    } else if (err && err.code === 'STOPPED') {
+      // 정지: finished 저장 안 함(저널 미완료 유지 → 이어하기 연동)
+      stopped = true;
+    } else {
+      throw err;
+    }
+  } finally {
+    // runner가 만든 수집 창 정리.
+    if (wins.mobile && !wins.mobile.isDestroyed()) wins.mobile.destroy();
+    if (wins.xhs && !wins.xhs.isDestroyed()) wins.xhs.destroy();
+    if (wins.douyin && !wins.douyin.isDestroyed()) wins.douyin.destroy();
+    // 최종 미해결 행 저장(전체 완주 후 그 행만 타겟 재시도용).
+    if (unresolvedPath) {
+      try {
+        require('fs').writeFileSync(unresolvedPath, JSON.stringify(summary.retryRows || []), 'utf8');
+        emit(`미해결 ${(summary.retryRows || []).length}행 저장: ${unresolvedPath}`);
+      } catch (e) { emit(`미해결 저장 실패: ${e.message}`); }
+    }
+  }
+
+  if (stopped) {
+    summary.stopped = true;
+    emit('사용자 정지됨.');
+    return summary;
+  }
+
+  if (summary.blocked) {
+    // 저널 finished 저장 안 함 → 잠잠할 때 재실행 시 이어하기 가능.
+    emit('샤오홍슈 위험제어로 작업 중단 — 부분 결과 반환. 잠잠해지면 재실행하세요.');
+    return summary;
+  }
+
+  // 모든 재시도 후에도 남은 미해결 튕김 — 수치는 보존됨(오삭제 없음). 재실행 권장만 안내.
+  summary.unresolved = summary.retryRows.length;
+  if (summary.unresolved) {
+    emit(`⚠ 최종 미해결 ${summary.unresolved}행 — 수치 보존(오삭제 없음). IP 잠잠할 때 재실행 권장.`);
+  }
+
+  if (journal) {
+    journal.saveProgress({ ...progress, finished: true, updatedAt: new Date().toISOString() });
+  }
+  emit('완료.');
+  return summary;
+}
+
+// 병원 하나 처리 완료 기록 후 progress 즉시 저장(중간 종료 대비).
+function markDone(journal, progress, done, name) {
+  if (done.has(name)) return;
+  done.add(name);
+  progress.completed.push(name);
+  progress.updatedAt = new Date().toISOString();
+  if (journal) journal.saveProgress(progress);
+}
+
+async function processHospital({ sheets, wins, hosp, today, emit, summary, control, managed, authorCache, onlyTabs = null, notify = null }) {
+  const spreadsheetId = S.extractSheetId(hosp.url);
+  emit(`▶ ${hosp.name} 처리 시작`);
+
+  let tabs;
+  try {
+    tabs = await S.getSheetTabs(sheets, spreadsheetId);
+  } catch (err) {
+    // 403 등 접근 실패 → 상위로
+    if (err && err.code === 403) err.code = 403;
+    throw err;
+  }
+
+  const activeTabs = tabs.filter((t) => !(Array.isArray(onlyTabs) && onlyTabs.length && !onlyTabs.includes(t)));
+  for (let i = 0; i < activeTabs.length; i++) {
+    const tab = activeTabs[i];
+    try {
+      await processTab({ sheets, wins, spreadsheetId, tab, today, emit, summary, hospName: hosp.name, control, managed, authorCache, notify });
+    } catch (err) {
+      if (isFatal(err)) throw err;
+      emit(`  [탭 오류] ${tab} — ${err && err.message ? err.message : err}`);
+      summary.errors.push(`${hosp.name}/${tab}: ${err && err.message ? err.message : err}`);
+    }
+    // 다음 탭이 도우인 탭이 아니면 도우인 창을 닫는다(영상 오디오/힙 해제). 다음 도우인 링크서 재생성.
+    const nextTab = activeTabs[i + 1];
+    if (!nextTab || !/도우인|douyin/i.test(nextTab)) wins.closeDouyin();
+  }
+  wins.closeDouyin(); // 병원 종료 시에도 정리
+}
+
+// 탭 grid 로딩 + 헤더/열 감지. 링크 탭이 아니면 null. (processTab·재시도 패스 공용)
+async function loadTabGrid(sheets, spreadsheetId, tab) {
+  const grid = await S.readTabGrid(sheets, spreadsheetId, tab);
+  const labelGrid = grid.map((row) => row.map((c) => c.value));
+  const headerRow = S.findHeaderRow(labelGrid);
+  if (headerRow === -1) return null; // 링크 탭 아님
+  const cols = S.detectColumns(labelGrid[headerRow]);
+  return { grid, headerRow, cols };
+}
+
+async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summary, hospName, control, managed, authorCache, notify }) {
+  const loaded = await loadTabGrid(sheets, spreadsheetId, tab);
+  if (!loaded) return;
+  const { grid, headerRow, cols } = loaded;
+  emit(`  · [${hospName}] ${tab} (링크 열 감지)`);
+
+  // 수집상태 열 확보: 없으면 헤더행 마지막 셀 다음 칸에 헤더 1회 기입 후 그 인덱스 사용.
+  if (cols.collectedAt === -1) {
+    const idx = (grid[headerRow] || []).length;
+    await S.writeCell(sheets, spreadsheetId, tab, idx, headerRow + 1, '수집상태');
+    cols.collectedAt = idx;
+  }
+
+  // full 모드(본류)에서만: 탭 진입 직후 수집상태 데이터 영역을 비워 이번 실행 스탬프만 남긴다.
+  // (재시도/최종 스윕 경로는 절대 clear 금지 — 스탬프 보존). clear 후 메모리 grid에는 옛 값이
+  // 잔존하므로 full 모드에서는 grid의 수집상태 값을 신뢰하지 않는다(stampBlocked·스킵 판정 참고).
+  if ((summary.runMode || 'full') === 'full') {
+    await S.clearColumn(sheets, spreadsheetId, tab, cols.collectedAt, headerRow + 2);
+  }
+
+  // 차단 회피: 순차 접근은 예측 가능한 봇 패턴 → 행 순서를 섞는다.
+  // 각 행은 독립적이라 순서가 결과에 영향 없음(로그만 무순).
+  const rowIdx = [];
+  for (let r = headerRow + 1; r < grid.length; r++) rowIdx.push(r);
+  for (let i = rowIdx.length - 1; i > 0; i--) {
+    const j = C.rand(0, i + 1);
+    const tmp = rowIdx[i];
+    rowIdx[i] = rowIdx[j];
+    rowIdx[j] = tmp;
+  }
+
+  for (const r of rowIdx) {
+    try {
+      await processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify });
+    } catch (err) {
+      if (isFatal(err)) throw err;
+      emit(`    [행 오류] [${hospName}] ${tab}!${r + 1} — ${err && err.message ? err.message : err}`);
+      summary.errors.push(`${hospName}/${tab}!${r + 1}: ${err && err.message ? err.message : err}`);
+    }
+  }
+}
+
+// (spreadsheetId, tab)별로 튕긴 행을 묶는다 → [{ spreadsheetId, tab, hospName, rows:[r...] }].
+function groupRetryRows(rows) {
+  const groups = new Map();
+  for (const item of rows) {
+    const key = item.spreadsheetId + '\u0000' + item.tab;
+    if (!groups.has(key)) {
+      groups.set(key, { spreadsheetId: item.spreadsheetId, tab: item.tab, hospName: item.hospName, rows: [] });
+    }
+    groups.get(key).rows.push(item.r);
+  }
+  return [...groups.values()];
+}
+
+// 튕긴 행 목록을 1회 패스로 재처리. 재시도 중 다시 튕긴 행은 processRow가 summary.retryRows에
+// 새로 push하므로, 호출자는 이 함수 호출 전에 rowsToRetry에 해당하는 행들을 큐에서 미리
+// 제거해두어야 이번 라운드 결과가 정확히 집계된다(재푸시 vs 잔여 혼동 방지).
+async function retryRowsOnce(rowsToRetry, { sheets, wins, today, emit, summary, control, managed, authorCache, notify }) {
+  for (const g of groupRetryRows(rowsToRetry)) {
+    await gate(control);
+    let loaded;
+    try {
+      loaded = await loadTabGrid(sheets, g.spreadsheetId, g.tab);
+    } catch (err) {
+      if (isFatal(err)) throw err;
+      emit(`  [재시도 탭 오류] [${g.hospName}] ${g.tab} — ${err && err.message ? err.message : err}`);
+      continue;
+    }
+    if (!loaded) continue;
+    const { grid, cols } = loaded;
+    for (const r of g.rows) {
+      try {
+        await processRow({ sheets, wins, spreadsheetId: g.spreadsheetId, tab: g.tab, grid, r, cols, today, emit, summary, hospName: g.hospName, control, managed, authorCache, notify });
+      } catch (err) {
+        if (isFatal(err)) throw err;
+        emit(`    [행 오류] [${g.hospName}] ${g.tab}!${r + 1} — ${err && err.message ? err.message : err}`);
+        summary.errors.push(`${g.hospName}/${g.tab}!${r + 1}: ${err && err.message ? err.message : err}`);
+      }
+    }
+  }
+}
+
+// 병원 단위 라이트 재시도: 방금 끝난 병원에서 튕긴 행만 즉시 재시도. 라운드 시작 시 새 세션을
+// 확보하고, 반응형 신원 교체(processRow 내부)가 잔여 튕김을 처리한다.
+// 최종 전체 스윕: 병원 루프 종료 후 남은 모든 튕김 행을 라운드마다 새 세션(신원 교체)으로 재수집.
+// 소진되거나 최대 라운드 도달 시 종료. 라운드 간 짧은 대기만(정지 반응성 유지).
+async function finalSweep(ctx) {
+  for (let round = 0; round < FINAL_SWEEP_MAX_ROUNDS; round++) {
+    if (!ctx.summary.retryRows.length) break;
+    const batch = ctx.summary.retryRows;
+    ctx.summary.retryRows = []; // 스냅샷 후 비움 — 재튕김분만 다음 라운드로 흘러간다.
+    if (round > 0) await gatedSleep(5000, ctx.control); // 라운드 간 짧은 대기(정지 반응성 유지)
+    ctx.emit(`최종 스윕 라운드 ${round + 1}: ${batch.length}행 — 새 세션으로 재시도`);
+    await ctx.wins.rotateXhs(); // 새 게스트 신원 확보
+    await retryRowsOnce(batch, ctx);
+  }
+}
+
+async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify }) {
+  const row = grid[r] || [];
+  const linkCell = row[cols.link];
+  const url = S.cellUrl(linkCell);
+  if (!url) return; // 링크 없음
+
+  // 대상 외 링크 조용히 패스: 관리하지 않는 사이트(other) 또는 미관리 종류.
+  const kind = C.classifyUrl(url);
+  const supported =
+    (kind === 'xhs' && managed && managed.xhs) ||
+    (kind === 'douyin' && managed && managed.douyin);
+  if (!supported) {
+    summary.offTarget++;
+    return;
+  }
+
+  // 요약 행 제외 — 앞쪽 3개 셀(순번/구분 영역)만 검사.
+  // 전체 행 검사 시 URL 슬러그의 우연한 'Kpi' 문자열(예: xhslink.com/o/23xFKpikwsu)에 오탐.
+  if (row.slice(0, 3).some((c) => S.isSummaryLabel(c && c.value))) return;
+
+  const rowNum = r + 1; // 1-based
+
+  // 실행 스코프 모드(summary.runMode):
+  //  'full'             — 모든 행 재수집(수치 최신화). 삭제날짜 행은 스킵(확정).
+  //  'incompleteRecheck'— 수치 빈 행 + 삭제날짜 행 재검증(살아있으면 삭제날짜 지우고 갱신). 채워진 정상행 스킵.
+  //  'incomplete'       — 수치 빈 행만. 삭제날짜·채워진 행 모두 스킵.
+  const mode = summary.runMode || 'full';
+  const delRaw = cols.deleted !== -1 ? String((row[cols.deleted] && row[cols.deleted].value) || '').trim() : '';
+  const hasDeleted = delRaw !== '';
+  let isRecheck = false; // 삭제날짜 행 재검증 중(살아있으면 되살림)
+  if (hasDeleted) {
+    if (mode === 'incompleteRecheck') {
+      isRecheck = true; // 삭제 재검증 진행
+    } else {
+      summary.skipped++;
+      return; // full·incomplete: 삭제 확정 행은 스킵
+    }
+  } else if (mode !== 'full') {
+    // incomplete·incompleteRecheck: 수집상태가 오늘 날짜로 시작하면 이번 실행에서 이미 성공 처리됨 → 스킵.
+    // 차단 스탬프('차단 ...')는 오늘로 시작하지 않으므로 재시도 대상으로 남는다(미완/차단만 재처리).
+    // incomplete 모드는 clear를 안 하므로 grid의 수집상태 값이 유효하다.
+    const stamp = cols.collectedAt !== -1 ? String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim() : '';
+    if (stamp.startsWith(today)) {
+      summary.skipped++;
+      return;
+    }
+  }
+
+  const pid = C.postId(url);
+
+  // 게시물 아닌 xhs 링크(프로필 /user/profile 등)는 수집 자체가 불가능한 대상 —
+  // 방문·신원교체 낭비 없이 확인불가로 종결(삭제 아님, 규칙 C 대상 아님).
+  if (!C.isDouyin(url) && !C.isXhsPost(url)) {
+    emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 게시물 아닌 링크(프로필 등)`);
+    return;
+  }
+
+  await gate(control); // 게시물 수집 직전 정지 확인
+
+  const isDy = C.isDouyin(url);
+
+  // 도우인 차단 확정 상태면 방문 없이 차단 스탬프 후 종료(헛방문 방지). 샤오홍슈는 계속.
+  if (isDy && summary.douyinBlocked) {
+    await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+    emit(`    [차단생략] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 차단 상태 — 방문 생략`);
+    return;
+  }
+
+  // 창이 닫혀 있으면 ensure*()가 새 창을 만들어 계속 — 세션은 파티션에 있어 유지됨.
+  // 규칙 2: 도우인 → 도우인 전용 창으로 수집 (dead 판정 없음)
+  let result = isDy
+    ? await C.collectDouyinPost(wins.ensureDouyin(), url)
+    : await C.collectPost(wins.ensureXhs(), url);
+
+  // 차단 회피: 게시물 사이 랜덤 지연 + 주기적 긴 휴식.
+  summary.visits = (summary.visits || 0) + 1;
+  await C.humanSleep();
+  if (summary.visits % C.LONG_BREAK_EVERY === 0) {
+    emit('    … 차단 회피용 휴식 중');
+    await C.longBreak();
+  }
+  // RAM 상한: 게스트 xhs는 N게시물마다 수집창을 재생성해 렌더러 힙 누수를 끊는다.
+  // 롱브레이크와 독립된 전용 카운터(글로벌 visits는 도우인 포함이라 불규칙) — 쿠키는
+  // 파티션에 유지되어 워밍업 재수행이 필요 없다(무거운 피드 재로드 회피).
+  if (C.isDouyin(url)) {
+    summary.douyinVisits = (summary.douyinVisits || 0) + 1;
+    if (summary.douyinVisits % C.DOUYIN_RECYCLE_EVERY === 0) {
+      wins.recycleDouyin();
+      emit('    도우인 수집창 재생성(메모리 해제)');
+    }
+  } else {
+    // 예방적 게스트 신원 교체: N게시물마다 새 세션+UA로 갈아 소프트 per-세션 한도를 미리 풀고
+    // 렌더러 힙 누수도 함께 끊는다(rotateXhs가 새 창 생성+워밍업 후 옛 창 destroy).
+    summary.xhsVisits = (summary.xhsVisits || 0) + 1;
+    if (summary.xhsVisits % XHS_ROTATE_EVERY === 0) {
+      await wins.rotateXhs();
+      emit('    게스트 신원 교체(새 세션+UA)');
+    }
+  }
+
+  // 도우인 수집 실패: 봇 퍼즐 벽인지 확인. 퍼즐이면 사용자 해결을 최대 1분 기다렸다가 같은 URL 1회 재수집.
+  // 여전히 실패하거나 타임아웃이면 도우인 차단으로 표시하고 차단 스탬프. 퍼즐 아닌 실패는 그냥 차단 스탬프.
+  if (isDy && result.kind !== 'ok') {
+    const dwin = wins.ensureDouyin();
+    if (await C.douyinPuzzlePresent(dwin)) {
+      const solved = await waitDouyinPuzzle(dwin, { emit, notify, control, timeoutMs: 60000 });
+      if (solved) {
+        result = await C.collectDouyinPost(dwin, url).catch(() => ({ kind: 'unknown' }));
+      }
+      if (!solved || result.kind !== 'ok') {
+        summary.douyinBlocked = true;
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        emit(`    [차단] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 퍼즐 미해결 → 차단 처리`);
+        return;
+      }
+    } else {
+      await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+      emit(`    [차단] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 수집 실패`);
+      return;
+    }
+  }
+  // 도우인 수집 성공 — 다음 실행 프리플라이트용 마지막 성공 URL 기록.
+  if (isDy) summary.lastDouyinUrl = url;
+
+  // 샤오홍슈에서 ok가 아닌 결과(dead·로그인/website-login 튕김·captcha·데이터없음)는 전부
+  // 세션 스로틀일 수 있으므로 반응형 처리 대상. 문자열 매칭은 취약(website-login/error가 '로그인'
+  // 문자열 없이 새던 버그) → kind !== 'ok'로 포괄한다. 삭제는 모바일이, 스로틀은 신원 교체가,
+  // 진짜 no-data는 재시도 예산 소진 후 확인불가로 자연 정리된다.
+  const xhsBounce = !C.isDouyin(url) && result.kind !== 'ok';
+  let res = result;
+  if (xhsBounce) {
+    // 규칙 C(사용자 지정): 튕기면 신원 교체(세션+UA) 1회 재시도 → 그래도 튕기면 삭제로 판정.
+    // 자동 재시도 큐/쿨다운은 쓰지 않는다(1회만). 오삭제 방지 안전장치 2가지만 둔다.
+    await wins.rotateXhs();
+    emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 튕김 — 신원 교체(세션+UA) 후 재시도`);
+    res = await C.collectPost(wins.ensureXhs(), url).catch(() => ({ kind: 'unknown', detail: '재시도 실패' }));
+    if (res.kind !== 'ok') {
+      // 게시물 아닌 링크는 위에서 이미 걸러졌으므로 여기 도달하는 건 게시물뿐.
+      // 카나리(확실히 살아있는 글)도 막히면 그 순간 세션/IP throttle → 무더기 오삭제 방지 위해
+      // 삭제 보류. 쿨다운으로 IP 압력을 식힌 뒤 재확인, 회복되면 계속 / 반복 실패면 실제 차단 종료.
+      if (!(await C.canaryAlive(wins.ensureXhs()))) {
+        summary.freshFailStreak = (summary.freshFailStreak || 0) + 1;
+        summary.retryRows.push({ spreadsheetId, tab, r, hospName }); // 확인불가 기록(unresolved 저장용)
+        emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)`);
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        if (summary.freshFailStreak >= STICKY_FAIL_LIMIT) {
+          // 즉시 종료 대신 쿨다운으로 IP 압력 완화 후 카나리 회복 확인(rotation 폭주/조기종료 방지).
+          summary.clusterCooldowns = (summary.clusterCooldowns || 0) + 1;
+          const cool = Math.min(90000 + (summary.clusterCooldowns - 1) * 60000, 300000);
+          emit(`    ⏸ 튕김 클러스터(연속 ${STICKY_FAIL_LIMIT}) — ${Math.round(cool / 1000)}초 쿨다운(${summary.clusterCooldowns})...`);
+          await gatedSleep(cool, control);
+          await wins.rotateXhs();
+          summary.freshFailStreak = 0;
+          if (await C.canaryAlive(wins.ensureXhs())) {
+            emit('    → 카나리 정상 — 세션 회복, 계속 진행.');
+            summary.clusterCooldowns = 0;
+          } else if (summary.clusterCooldowns >= 3) {
+            emit('    ⛔ 쿨다운 3회에도 카나리 막힘 — 실제 차단. 작업 종료(잠잠할 때 재실행).');
+            summary.blocked = true;
+            throw blockedErr();
+          }
+        }
+        return;
+      }
+      // 카나리 정상 + 게시물인데 세션+UA 교체해도 접속 불가 → 삭제 확정(규칙 C).
+      summary.freshFailStreak = 0;
+      summary.clusterCooldowns = 0;
+      emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) — 세션+UA 교체·카나리 정상인데 접속 불가 → 삭제`);
+      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+      return;
+    }
+    // res.kind === 'ok' → 신원 교체로 복구됨 → 아래 갱신 로직으로 진행
+  }
+  summary.freshFailStreak = 0;
+
+  // 여기 도달하는 도우인은 항상 ok(비-ok는 위 도우인 퍼즐/차단 분기에서 이미 반환됨).
+  // 샤오홍슈 unknown → 확인불가(자동 재시도 없음, unresolved 기록 + 차단 스탬프).
+  if (res.kind === 'unknown') {
+    const why = res.detail ? ` — ${res.detail}` : '';
+    emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지${why}`);
+    summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+    await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+    return;
+  }
+
+  // 삭제 재검증(isRecheck)인데 살아있음(ok) → 오삭제였던 것 → 삭제날짜 지우고 아래에서 수치 갱신.
+  if (isRecheck && cols.deleted !== -1) {
+    await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, '');
+    summary.undeleted = (summary.undeleted || 0) + 1;
+    emit(`    [삭제복구] [${hospName}] ${tab}!${rowNum} (${pid}) 살아있음 → 삭제날짜 지움, 수치 갱신`);
+  }
+
+  // 이 행에서 기입할 셀들을 pending에 모아 행 끝에 1콜(writeCells)로 배치한다.
+  const pending = [];
+
+  // 규칙 4: 살아있음 → 라이브값으로 정정(감소 포함) (신원 교체로 얻은 res 사용)
+  const live = { like: res.like, save: res.save, cmt: res.cmt };
+  const targets = [
+    { col: cols.like, val: live.like, name: '좋아요' },
+    { col: cols.save, val: live.save, name: '저장' },
+    { col: cols.comment, val: live.cmt, name: '댓글' },
+  ];
+  const changed = [];
+  for (const t of targets) {
+    if (t.col === -1) continue;
+    const existing = (row[t.col] && row[t.col].value) || '';
+    const next = S.decideMetricUpdate(existing, t.val);
+    if (next !== null && String(next) !== String(existing).replace(/,/g, '')) {
+      pending.push({ col: t.col, rowNum, value: next });
+      summary.updatedCells++;
+      changed.push(`${t.name}=${next}`);
+    }
+  }
+
+  // 규칙 5: 작성자 정보(아이디/팔로워/이름) — 열이 하나라도 있으면 채움.
+  // 항상 최신값 덮어쓰기, 단 수집 실패/빈 값이면 기존 유지(절대 빈 값으로 덮지 않음).
+  if (cols.authorId !== -1 || cols.follower !== -1 || cols.authorName !== -1) {
+    try {
+      await updateAuthorCells({
+        wins, row, rowNum, cols,
+        author: res.author || null, url, control, summary, authorCache, changed, pending,
+      });
+    } catch (e) {
+      if (isFatal(e)) throw e; // 정지 요청은 삼키지 않음
+      // 프로필 수집 실패는 조용히 무시 — 이름 등 이미 기록된 것만 반영, 행 오류로 던지지 않음
+    }
+  }
+
+  // 수집 성공 스탬프(수집상태). 수치 변화가 없어도 성공 방문이면 기입.
+  if (cols.collectedAt !== -1) {
+    pending.push({ col: cols.collectedAt, rowNum, value: S.nowStamp() });
+  }
+
+  // 행 단위 배치 쓰기(좋아요/저장/댓글 + 아이디/팔로워/이름 + 수집상태) — 1콜.
+  await S.writeCells(sheets, spreadsheetId, tab, pending);
+
+  if (changed.length) {
+    emit(`    [갱신] [${hospName}] ${tab}!${rowNum} (${pid}) ${changed.join(', ')}`);
+  } else {
+    emit(`    [유지] [${hospName}] ${tab}!${rowNum} (${pid}) 변화 없음`);
+  }
+}
+
+// 작성자 열 한 칸 갱신 판정 후 pending에 push(직접 쓰기 대신 배치). 열 존재 && 수집값 있음 && 기존과 다를 때만.
+// existingRaw는 호출부에서 (팔로워의 경우) 콤마 제거 후 넘긴다.
+function pushAuthorCol(pending, colIdx, rowNum, existingRaw, next, label, changed, summary) {
+  if (colIdx === -1) return;
+  const decided = S.decideAuthorUpdate(existingRaw, next);
+  if (decided === null) return;
+  pending.push({ col: colIdx, rowNum, value: decided });
+  summary.updatedCells++;
+  changed.push(`${label}=${decided}`);
+}
+
+// 작성자 아이디/팔로워/이름 수집·기록(pending에 push). 프로필 방문은 run당 작성자별 1회(authorCache).
+async function updateAuthorCells({ wins, row, rowNum, cols, author, url, control, summary, authorCache, changed, pending }) {
+  if (!author) return; // dead/unknown은 애초에 여기 안 옴. author 없으면 기록 안 함.
+
+  const isDy = C.isDouyin(url);
+  let name = author.nickname || null;
+  let id = null;
+  let follower = null;
+
+  // 아이디·팔로워가 이미 채워져 있으면 프로필 방문 생략(id/follower null 유지 → 기존값 보존).
+  // 이름(nickname)은 게시물 페이지 값이라 프로필 방문과 무관하게 항상 반영.
+  const idFilled = cols.authorId === -1 || String((row[cols.authorId] && row[cols.authorId].value) || '').trim() !== '';
+  const fanFilled = cols.follower === -1 || String((row[cols.follower] && row[cols.follower].value) || '').trim() !== '';
+  const skipProfile = idFilled && fanFilled;
+
+  if (!skipProfile) {
+    if (isDy) {
+      follower = author.fans == null ? null : author.fans; // 게시물 페이지 값 우선
+      // 아이디 열이 있을 때만 프로필 방문(抖音号 수집)
+      if (cols.authorId !== -1 && author.profileUrl) {
+        const key = `douyin:${author.profileUrl}`;
+        let prof = authorCache.get(key);
+        if (prof === undefined) {
+          await gate(control); // 프로필 수집 직전
+          prof = await C.collectDouyinAuthorProfile(wins.ensureDouyin(), author.profileUrl);
+          // 일시 실패(null)는 캐시하지 않음 — 같은 작성자의 다음 행에서 재시도
+          if (prof) authorCache.set(key, prof);
+          await C.humanSleep();
+        }
+        if (prof) {
+          id = prof.douyinId || null;
+          if (follower == null && prof.fans != null) follower = prof.fans; // 게시물 값 없을 때만 보조
+        }
+      }
+    } else {
+      // 샤오홍슈: id/팔로워 열이 있을 때만 프로필 방문(redId/fans 수집).
+      // 게스트 모드에서도 워밍업+페이싱하면 프로필이 redId/fans를 반환한다(실측 확인).
+      // 프로필이 캡차/실패면 collectXhsAuthorProfile이 null 반환 → 기존값 유지(무해).
+      if ((cols.authorId !== -1 || cols.follower !== -1) && author.userId) {
+        const key = `xhs:${author.userId}`;
+        let prof = authorCache.get(key);
+        if (prof === undefined) {
+          await gate(control); // 프로필 수집 직전
+          prof = await C.collectXhsAuthorProfile(wins.ensureXhs(), author.userId, author.xsecToken);
+          // 일시 실패(null)는 캐시하지 않음 — 같은 작성자의 다음 행에서 재시도
+          if (prof) authorCache.set(key, prof);
+          await C.humanSleep();
+        }
+        if (prof) {
+          id = prof.redId || null;
+          follower = prof.fans == null ? null : prof.fans;
+        }
+      }
+    }
+  }
+
+  // 기록 순서: 아이디 → 팔로워 → 이름 (로그 표기 순서와 동일)
+  pushAuthorCol(pending, cols.authorId, rowNum,
+    (row[cols.authorId] && row[cols.authorId].value) || '', id, '아이디', changed, summary);
+  pushAuthorCol(pending, cols.follower, rowNum,
+    String((row[cols.follower] && row[cols.follower].value) || '').replace(/,/g, ''), follower, '팔로워', changed, summary);
+  pushAuthorCol(pending, cols.authorName, rowNum,
+    (row[cols.authorName] && row[cols.authorName].value) || '', name, '이름', changed, summary);
+}
+
+module.exports = { run, gate, stopErr };
+
+// ---------- 셀프테스트 ----------
+if (require.main === module) {
+  const assert = require('assert');
+  (async () => {
+    // 1) control 없음/무동작이면 즉시 통과(일시정지 제거 — stopped만 확인)
+    await gate(null);
+    await gate({ stopped: false });
+
+    // 2) stopped면 STOPPED throw
+    let threw = null;
+    try {
+      await gate({ stopped: true });
+    } catch (e) {
+      threw = e;
+    }
+    assert.ok(threw && threw.code === 'STOPPED', 'stopped은 STOPPED throw');
+
+    // 5) only 필터: run 루프의 continue 조건과 동일한 술어 검증
+    const excluded = (only, name) => Array.isArray(only) && only.length && !only.includes(name);
+    assert.ok(excluded(['A', 'B'], 'C'), 'only 목록에 없으면 제외');
+    assert.ok(!excluded(['A', 'B'], 'A'), 'only 목록에 있으면 처리');
+    assert.ok(!excluded(null, 'A'), 'only=null이면 전체');
+    assert.ok(!excluded([], 'A'), 'only=빈배열이면 전체');
+    // onlyTabs 필터도 동일 술어(탭명 기준)
+    assert.ok(excluded(['6.기자단'], '1.KOS'), 'onlyTabs에 없는 탭 제외');
+    assert.ok(!excluded(['6.기자단'], '6.기자단'), 'onlyTabs에 있는 탭 처리');
+
+    // 6) processRow의 supported 술어 검증(대상 외 패스 조건과 동일).
+    const supported = (kind, managed) =>
+      (kind === 'xhs' && managed.xhs) || (kind === 'douyin' && managed.douyin);
+    const both = { xhs: true, douyin: true };
+    assert.ok(supported(C.classifyUrl('https://xhslink.com/o/abc'), both), '샤오홍슈 관리 시 xhs 수집');
+    assert.ok(supported(C.classifyUrl('https://www.douyin.com/video/1'), both), '도우인 관리 시 도우인 수집');
+    assert.ok(!supported(C.classifyUrl('https://naver.com/x'), both), 'other는 항상 패스');
+    assert.ok(!supported(C.classifyUrl('https://xhslink.com/o/abc'), { xhs: false, douyin: true }), '샤오홍슈 미관리면 패스');
+    assert.ok(!supported(C.classifyUrl('https://www.douyin.com/v/1'), { xhs: true, douyin: false }), '도우인 미관리면 패스');
+
+    // 7) 작성자 쓰기 판정: 빈값 유지 / 덮어쓰기 / 동일값 스킵 (sheets.decideAuthorUpdate 위임)
+    assert.strictEqual(S.decideAuthorUpdate('米娅', ''), null, '빈 수집값이면 기존 유지');
+    assert.strictEqual(S.decideAuthorUpdate('old', 'new'), 'new', '값 다르면 덮어씀');
+    assert.strictEqual(S.decideAuthorUpdate('米娅', '米娅'), null, '동일값이면 스킵');
+    // 팔로워는 콤마 제거 후 비교(호출부 정규화) → 낮아져도 기록
+    assert.strictEqual(S.decideAuthorUpdate('1,175'.replace(/,/g, ''), 800), 800, '팔로워 낮아져도 기록');
+
+    // 8) 튕긴 행 재시도 그룹핑: (시트,탭)별로 묶고 행 인덱스를 모은다.
+    const grouped = groupRetryRows([
+      { spreadsheetId: 'A', tab: 't1', hospName: 'H', r: 3 },
+      { spreadsheetId: 'A', tab: 't1', hospName: 'H', r: 5 },
+      { spreadsheetId: 'A', tab: 't2', hospName: 'H', r: 2 },
+      { spreadsheetId: 'B', tab: 't1', hospName: 'G', r: 1 },
+    ]);
+    assert.strictEqual(grouped.length, 3, '(시트,탭) 3그룹');
+    assert.deepStrictEqual(grouped[0].rows, [3, 5], '같은 시트·탭 행 병합');
+    assert.deepStrictEqual(groupRetryRows([]), [], '빈 목록은 빈 그룹');
+
+    // 9) 비게시물 URL은 삭제 대상 아님(규칙 C 사전 필터) — 프로필 링크 오삭제 방지.
+    assert.ok(!C.isXhsPost('https://www.xiaohongshu.com/user/profile/69a6?x=1'), '프로필 URL은 게시물 아님');
+    assert.ok(C.isXhsPost('https://www.xiaohongshu.com/explore/6a2b?x=1'), 'explore는 게시물');
+    assert.ok(C.isXhsPost('https://www.xiaohongshu.com/discovery/item/6a2b?x=1'), 'discovery/item은 게시물');
+
+    // 10) finalSweep 배치 스냅샷: 스냅샷 후 큐를 비워야 재튕김분만 다음 라운드로 흐른다.
+    let sweepQ = [{ hospName: 'H', spreadsheetId: 'A', tab: 't1', r: 1 }];
+    const batch = sweepQ;
+    sweepQ = [];
+    assert.strictEqual(batch.length, 1, '배치는 이번 라운드 전량 스냅샷');
+    assert.strictEqual(sweepQ.length, 0, '스냅샷 후 큐는 비워짐(재튕김만 재적재)');
+
+    // 11) 반응형 신원 교체 종료 조건: 새 세션으로도 STICKY_FAIL_LIMIT 연속 실패 시 차단 판단.
+    const shouldBlock = (streak) => streak >= STICKY_FAIL_LIMIT;
+    assert.ok(!shouldBlock(STICKY_FAIL_LIMIT - 1), '임계값 미만은 계속');
+    assert.ok(shouldBlock(STICKY_FAIL_LIMIT), '임계값 도달 시 차단');
+
+    // 12) xhsBounce 술어: xhs의 ok 아닌 결과 전부 반응형 교체 대상(도우인 제외).
+    const isBounce = (isDouyin, kind) => !isDouyin && kind !== 'ok';
+    assert.ok(isBounce(false, 'dead'), 'xhs dead는 튕김');
+    assert.ok(isBounce(false, 'unknown'), 'xhs unknown(로그인/website-login/데이터없음)은 튕김');
+    assert.ok(!isBounce(false, 'ok'), 'xhs ok는 튕김 아님');
+    assert.ok(!isBounce(true, 'dead'), '도우인은 튕김 처리 안 함');
+
+    // 13) incomplete 모드 스킵 술어: 수집상태가 오늘 날짜로 시작하면 스킵(성공 스탬프),
+    //     차단 스탬프('차단 ...')는 오늘로 시작하지 않아 재시도 대상으로 남는다.
+    const todayStr = '2026-07-19';
+    const startsToday = (stamp) => String(stamp).trim().startsWith(todayStr);
+    assert.ok(startsToday(S.nowStamp(new Date(2026, 6, 19, 10, 5))), '오늘 성공 스탬프 → 스킵');
+    assert.ok(!startsToday(`차단 ${S.nowStamp(new Date(2026, 6, 19, 10, 5))}`), '오늘 차단 스탬프 → 스킵 안 함(재시도)');
+    assert.ok(!startsToday('2026-07-18 23:59'), '어제 스탬프 → 스킵 안 함');
+    assert.ok(!startsToday(''), '빈 값 → 스킵 안 함');
+
+    // 14) stampBlocked 재기입 생략 술어(재시도 경로): 이미 오늘 '차단' 스탬프면 재기입 생략.
+    const skipBlocked = (existing, t) => {
+      const v = String(existing).trim();
+      return v.startsWith('차단') && v.includes(t);
+    };
+    assert.ok(skipBlocked('차단 2026-07-19 10:05', todayStr), '오늘 차단 스탬프면 재기입 생략');
+    assert.ok(!skipBlocked('차단 2026-07-18 10:05', todayStr), '어제 차단 스탬프면 재기입');
+    assert.ok(!skipBlocked('2026-07-19 10:05', todayStr), '성공 스탬프는 차단 아님 → 재기입');
+
+    console.log('runner.js 셀프테스트 통과');
+  })().catch((e) => {
+    console.error('runner.js 셀프테스트 실패:', e);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,688 @@
+'use strict';
+
+// 숨김 BrowserWindow로 샤오홍슈 게시물 라이브 수치 수집 + dead 판정.
+// electron은 창 생성 함수 안에서만 lazy-require → 순수 함수 셀프테스트를 plain node로 실행 가능.
+
+const PARTITION = 'persist:xhs';
+const DOUYIN_PARTITION = 'persist:douyin';
+const POLL_INTERVAL_MS = 400;
+const POLL_MAX = 12;
+const BETWEEN_POSTS_MS = 1500;
+
+const DOUYIN_POLL_INTERVAL_MS = 500;
+const DOUYIN_POLL_MAX = 16;
+
+const DOUYIN_HOSTS = ['douyin.com', 'v.douyin.com'];
+const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'rednote.com'];
+
+// 페이지에서 interactInfo + 작성자(user) 추출하는 스크립트 (브리프의 검증된 스크립트).
+// interactInfo를 찾은 동일 note 객체의 .user에서 author를 뽑는다. user 없으면 author:null.
+const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var info=null,usr=null;if(nd){if(nd[id]&&nd[id].note){info=nd[id].note.interactInfo;usr=nd[id].note.user;}if(!info){for(var k in nd){if(nd[k]&&nd[k].note&&nd[k].note.interactInfo){info=nd[k].note.interactInfo;usr=nd[k].note.user;break;}}}}if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname};return {status:'ok',like:parseInt(info.likedCount||'0')||0,save:parseInt(info.collectedCount||'0')||0,cmt:parseInt(info.commentCount||'0')||0,author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+
+// 샤오홍슈 프로필 페이지 — 小红书号(redId)/팔로워 추출.
+// userPageData / interactions가 Vue ref일 수 있어 _rawValue||value||자기자신 언랩 필수.
+const XHS_PROFILE_SCRIPT = `(function(){try{var u=window.__INITIAL_STATE__&&window.__INITIAL_STATE__.user;var pd=u&&u.userPageData;pd=pd&&(pd._rawValue||pd.value||pd);if(!pd||!pd.basicInfo)return {status:'pending'};var it=pd.interactions||[];it=it._rawValue||it.value||it;var fans=null;for(var i=0;i<it.length;i++){if(it[i]&&it[i].type==='fans'){fans=it[i].count;break;}}return {status:'ok',redId:String(pd.basicInfo.redId||''),fans:fans==null?null:String(fans)};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+
+// 도우인 게시물 페이지 — 작성자 닉네임/팔로워/프로필링크(DOM).
+// user-info 텍스트 "米娅粉丝1175获赞2.6万关注" → nick=米娅, fans=1175. href는 프로토콜 상대(//) → https: 접두 필요.
+const DOUYIN_AUTHOR_SCRIPT = `(function(){try{var ui=document.querySelector('[data-e2e="user-info"]');var a=ui?ui.querySelector('a[href*="/user/"]'):null;if(!a)a=document.querySelector('a[href*="/user/MS4"]');var txt=ui?(ui.textContent||''):'';var m=txt.match(/^(.*?)粉丝([0-9.,\\u4e07\\u4ebf\\uB9CC\\uC5B5wWkKmM]+)/);return {nick:m?m[1].trim():null,fans:m?m[2]:null,href:a?a.getAttribute('href'):null};}catch(e){return null;}})()`;
+
+// 도우인 프로필 페이지 — 抖音号/팔로워 추출.
+const DOUYIN_PROFILE_SCRIPT = `(function(){try{var t=document.body?document.body.innerText:'';var m=t.match(/\\u6296\\u97f3\\u53f7[:\\uff1a]?\\s*([A-Za-z0-9_.\\-]+)/);var f=document.querySelector('[data-e2e="user-fans-count"]');return {status:m?'ok':'pending',douyinId:m?m[1]:null,fans:f?(f.textContent||'').replace(/\\u7c89\\u4e1d/,'').trim():null};}catch(e){return {status:'err'};}})()`;
+
+// 도우인 수치 파싱: "1.2万"→12000, "3457"→3457, "1,234"→1234, 비숫자 라벨→0.
+// 팔로워/좋아요 등 카운트 문자열 → 정수.
+// 사이트 UI 언어(계정 로케일)에 따라 단위 문자가 달라짐:
+//  중국어 万/亿/千, 한국어 만/억/천, 영어 K/M/B, w/W(만) 모두 처리.
+function parseCount(raw) {
+  if (raw == null) return 0;
+  const s = String(raw).trim().replace(/,/g, '');
+  const m = s.match(/^([\d.]+)\s*([万亿千만억천kKmMbBwW]?)/);
+  if (!m || m[1] === '' || m[1] === '.') return 0;
+  const n = parseFloat(m[1]);
+  if (!isFinite(n)) return 0;
+  const unit = m[2];
+  if (unit === '千' || unit === '천' || unit === 'k' || unit === 'K') return Math.round(n * 1000);
+  if (unit === '万' || unit === '만' || unit === 'w' || unit === 'W') return Math.round(n * 10000);
+  if (unit === 'm' || unit === 'M') return Math.round(n * 1000000);
+  if (unit === '亿' || unit === '억') return Math.round(n * 100000000);
+  if (unit === 'b' || unit === 'B') return Math.round(n * 1000000000);
+  return Math.round(n);
+}
+
+// 도우인 페이지에서 좋아요/저장/댓글 raw textContent 추출.
+// digg 셀렉터 자체가 없으면 present:false → 아직 로딩 중 or noinfo 판정용.
+const DOUYIN_EXTRACT_SCRIPT = `(function(){try{function t(sel){var el=document.querySelector(sel);return el?el.textContent:null;}var digg=t('[data-e2e="video-player-digg"]');return {present:digg!==null,like:digg,save:t('[data-e2e="video-player-collect"]'),cmt:t('[data-e2e="feed-comment-icon"]')};}catch(e){return {present:false,err:String(e&&e.message)};}})()`;
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---------- 차단(위험제어) 회피: 사람스러운 랜덤 페이싱 ----------
+// 고정 간격은 봇 신호. 게시물 사이 지연을 넓게 흔들고, 주기적으로 긴 휴식을 넣는다.
+// ponytail: 값은 경험적 튜닝 노브 — 여전히 차단되면 범위를 더 키운다.
+// 중간 프로필(2026-07-17): 보수값(4~11s/12개마다 25~55s) 대비 ~절반 시간.
+// 튕김은 이제 runner의 적응형 백오프(쿨다운+재워밍업)가 처리하므로 페이싱은 완화.
+// 페이싱 중간값(2026-07-18 재조정): 완화(0.7~1.8s)는 세션 throttle을 앞당겨 rotation
+// 폭주(20분 34회)→IP 신규세션 압력→새 세션도 튕김 악순환을 일으켰다(실측). rotation(≈15s)이
+// 절약한 페이싱(≈2s)보다 훨씬 비싸므로 예방적 페이싱을 되살린다. rotation은 대체가 아닌 fallback.
+// 원래 medium(2~5s)보다는 약간 빠른 중간값.
+const HUMAN_MIN_MS = 1500;
+const HUMAN_MAX_MS = 3500;
+const LONG_BREAK_EVERY = 25; // 게시물 N개마다
+const LONG_BREAK_MIN_MS = 10000;
+const LONG_BREAK_MAX_MS = 18000;
+const XHS_RECYCLE_EVERY = 15; // 게스트 xhs N게시물마다 수집창 재생성(렌더러 힙 누수 상한)
+const XHS_ROTATE_EVERY = 60; // N게시물마다 게스트 신원(쿠키+UA) 통째 교체 — 소프트 per-게스트 한도 예방 리셋
+const DOUYIN_RECYCLE_EVERY = 8; // 도우인 영상 페이지는 더 무거워 더 자주 재생성
+
+function rand(min, max) {
+  return Math.floor(min + Math.random() * (max - min));
+}
+function humanSleep() {
+  return sleep(rand(HUMAN_MIN_MS, HUMAN_MAX_MS));
+}
+function longBreak() {
+  return sleep(rand(LONG_BREAK_MIN_MS, LONG_BREAK_MAX_MS));
+}
+
+// 렌더러 스크립트 실행. 반드시 이 헬퍼를 쓴다 — 생 executeJavaScript는 렌더러가 먹통이거나
+// 사용자가 창을 닫으면 Promise가 resolve/reject 둘 다 안 되어 실행 전체가 영구 정지한다
+// (실측: 도우인 프리플라이트에서 창 닫자 무한 대기). 파괴된 창은 즉시 null, 타임아웃도 null.
+const EXEC_TIMEOUT_MS = 5000;
+async function execJs(win, script, timeoutMs = EXEC_TIMEOUT_MS) {
+  if (!win || win.isDestroyed()) return null;
+  try {
+    const TIMED_OUT = Symbol('timeout');
+    const r = await Promise.race([
+      win.webContents.executeJavaScript(script, true),
+      sleep(timeoutMs).then(() => TIMED_OUT),
+    ]);
+    return r === TIMED_OUT ? null : r;
+  } catch (e) {
+    return null; // 창 파괴·스크립트 오류는 판정 불가로 취급
+  }
+}
+
+// 샤오홍슈 워밍업: 게시물 직행 대신 홈(/explore)을 먼저 열고 잠깐 머무른다.
+// 사람이 피드를 보다 게시물로 들어가는 흐름을 흉내내 위험제어를 낮춘다.
+async function warmupXhs(win) {
+  await loadWithTimeout(win, 'https://www.xiaohongshu.com/explore');
+  await sleep(rand(3000, 6000));
+  try {
+    // 스크롤은 위험제어용 부수효과일 뿐 — 실패해도 워밍업 계속.
+    await execJs(win, 'window.scrollTo(0, 400 + Math.random()*800)', 3000);
+  } catch (e) {
+    /* 스크롤 실패는 무시 */
+  }
+  await sleep(rand(1500, 3500));
+}
+
+// 도우인 봇 퍼즐/캡차 벽 감지: DOM에 captcha 요소(id/class에 'captcha' 또는 captcha iframe)가
+// 있으면 true. 감지만 한다 — 자동 풀이/우회 없음. 해결은 사용자가 직접.
+// 도우인은 퍼즐이 없어도 빈 captcha 컨테이너를 DOM에 상시 심어둔다(SDK 사전 로드) →
+// 존재 여부가 아니라 "화면에 보이는지"(크기 + display/visibility/opacity)로 판정해야 오탐이 없다.
+const DOUYIN_PUZZLE_SCRIPT =
+  `(function(){try{var els=document.querySelectorAll('[id*="captcha" i],[class*="captcha" i],iframe[src*="captcha"]');for(var i=0;i<els.length;i++){var el=els[i],r=el.getBoundingClientRect();if(r.width>10&&r.height>10){var s=getComputedStyle(el);if(s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0')return true;}}return false;}catch(e){return false;}})()`;
+
+async function douyinPuzzlePresent(win) {
+  return !!(await execJs(win, DOUYIN_PUZZLE_SCRIPT, 3000));
+}
+
+// 게스트 신원 교체용 새 인메모리 파티션 이름. persist: 접두 없음 → 창 파괴 시 세션 폐기
+// (디스크 증가 0, 매번 완전 새 게스트). clearStorageData는 직후 워밍업을 멈추게 해 쓰지 않는다.
+let xhsPartitionSeq = 0;
+function nextXhsPartition() {
+  xhsPartitionSeq += 1;
+  return `xhs-guest-${xhsPartitionSeq}`;
+}
+
+// 카나리: 살아있음이 확인된 링크들. 연속 튕김이 위험제어(throttle)인지 죽은 링크
+// 클러스터인지 구분한다. 카나리가 열리면 IP는 정상 → 튕김은 죽은 링크(중단 불필요).
+// 하나가 삭제될 수 있으니 여러 개 두고 하나라도 성공하면 정상으로 본다.
+const CANARY_URLS = [
+  'https://www.xiaohongshu.com/explore/6a1d2d2b000000001002d000?xsec_token=ABjT11UzSwBpD8ySpvZCXqVI9rKf9Gf5xpQ_3Xq_uR97A=&xsec_source=pc_user',
+  'https://www.xiaohongshu.com/explore/6a06dbcf000000000f03ac00?xsec_token=ABs0XfcvtAvXcaEGhHDF4N2tzphGcRQjDOWS9wEMIScOw=&xsec_source=pc_user',
+];
+
+// 카나리 접속 성공(=IP 정상, 튕김은 죽은 링크) 시 true, 전부 튕기면(=진짜 throttle) false.
+async function canaryAlive(win) {
+  for (const u of CANARY_URLS) {
+    try {
+      const r = await collectPost(win, u);
+      if (r && r.kind === 'ok') return true;
+    } catch (e) {
+      /* 다음 카나리 시도 */
+    }
+  }
+  return false;
+}
+
+function isDouyin(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    return DOUYIN_HOSTS.some((h) => host === h || host.endsWith('.' + h));
+  } catch (e) {
+    return /douyin\.com/i.test(url);
+  }
+}
+
+function isXhs(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    return XHS_HOSTS.some((h) => host === h || host.endsWith('.' + h));
+  } catch (e) {
+    return /xiaohongshu\.com|xhslink\.com/i.test(url);
+  }
+}
+
+// xhs '게시물' 링크 여부(/explore/<id>, /discovery/item/<id>, xhslink 단축).
+// /user/profile/ 같은 프로필 링크는 게시물이 아님 → 삭제 판정 대상에서 제외(오삭제 방지).
+function isXhsPost(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, '');
+    if (host === 'xhslink.com' || host.endsWith('.xhslink.com')) return true;
+    return /\/(explore|discovery\/item)\/[A-Za-z0-9]+/.test(u.pathname);
+  } catch (e) {
+    return false;
+  }
+}
+
+// URL을 수집 대상 종류로 분류 → 'xhs' | 'douyin' | 'other'.
+function classifyUrl(url) {
+  if (isDouyin(url)) return 'douyin';
+  if (isXhs(url)) return 'xhs';
+  return 'other';
+}
+
+// 도우인 URL 정규화: 시트 링크가 /user/self?...modal_id=<영상ID> 형식이면
+// (self = 로그인 계정 자신 → 게스트 접근 불가) modal_id를 뽑아 표준 /video/<id>로 변환.
+// 표준 영상 URL(/video/<id> 또는 v.douyin.com 단축)은 그대로 둔다.
+function normalizeDouyinUrl(url) {
+  try {
+    const u = new URL(url);
+    const modalId = u.searchParams.get('modal_id');
+    if (modalId && /^\d+$/.test(modalId)) {
+      return `https://www.douyin.com/video/${modalId}`;
+    }
+    return url;
+  } catch (e) {
+    return url;
+  }
+}
+
+// rednote.com은 샤오홍슈 해외 도메인 — 같은 백엔드·같은 게시물 ID·같은 xsec_token(실측 확인:
+// 동일 토큰으로 양쪽 도메인에서 interactInfo 수치·작성자가 완전히 일치).
+// 워밍업·레퍼러·카나리·모바일 삭제판정이 모두 xiaohongshu.com 기준이므로 여기서 도메인을 통일해
+// 기존에 검증된 수집 경로를 그대로 재사용한다(도메인별 분기 불필요).
+// search/hash는 문자열 그대로 이어붙인다 — searchParams를 거치면 xsec_token의 '='가 재인코딩된다.
+function normalizeXhsUrl(url) {
+  const s = String(url || '');
+  try {
+    const u = new URL(s);
+    if (u.hostname.replace(/^www\./, '').toLowerCase() === 'rednote.com') {
+      return 'https://www.xiaohongshu.com' + u.pathname + u.search + u.hash;
+    }
+    return s;
+  } catch (e) {
+    return s;
+  }
+}
+
+// 게시물 ID (로그용, URL 전체 대신)
+function postId(url) {
+  try {
+    const p = new URL(url).pathname.split('/').filter(Boolean);
+    return p[p.length - 1] || url;
+  } catch (e) {
+    return url;
+  }
+}
+
+// noinfo 상태에서 dead 여부 판정.
+// /explore?source=404 또는 게시물 id 없는 /explore 홈 → dead
+function isDeadNoinfo(lastResult) {
+  if (!lastResult || lastResult.status !== 'noinfo') return false;
+  const path = String(lastResult.path || '').split('?')[0];
+  const segs = path.split('/').filter(Boolean);
+  // /explore 경로인데 뒤에 게시물 id가 없음 = 홈으로 튕김
+  if (segs.length === 0) return true;
+  if (segs[0] === 'explore' && segs.length === 1) return true;
+  return false;
+}
+
+// Electron 기본 UA에는 'Electron/…' 문자열이 박혀 있어 샤오홍슈가 자동화로 탐지하고
+// website-login/error로 튕긴다(실측). 실제 Chrome UA로 위장하면 게스트로 정상 수집된다.
+// 풀에서 하나를 골라 게스트 신원마다 다른 UA를 쓴다(UA만으로 IP 차단이 풀리진 않지만,
+// 신원 리셋 때 쿠키와 함께 UA도 바꿔 지문 일관성을 유지 — 쿠키 유지한 채 UA만 바꾸면 부자연).
+const CHROME_UAS = [
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+];
+const CHROME_UA = CHROME_UAS[0]; // 회전 미지정 시 기본(도우인·초기 등)
+
+function pickChromeUa() {
+  return CHROME_UAS[Math.floor(Math.random() * CHROME_UAS.length)];
+}
+
+function makeCollectorWindow(opts) {
+  const show = !!(opts && opts.show);
+  const partition = (opts && opts.partition) || PARTITION;
+  const ua = (opts && opts.ua) || CHROME_UA;
+  const title =
+    partition === DOUYIN_PARTITION ? '수집 모니터(도우인)' : '수집 모니터(샤오홍슈)';
+  const { BrowserWindow, session } = require('electron');
+  // 세션·윈도우 양쪽에 Chrome UA 설정(요청 헤더 + navigator.userAgent 모두 위장).
+  try { session.fromPartition(partition).setUserAgent(ua); } catch (e) { /* UA 설정 실패는 무시 */ }
+  const win = show
+    ? new BrowserWindow({ show: true, width: 520, height: 720, title, webPreferences: { partition, offscreen: false } })
+    : new BrowserWindow({ show: false, webPreferences: { partition, offscreen: false } });
+  try { win.webContents.setUserAgent(ua); } catch (e) { /* UA 설정 실패는 무시 */ }
+  // 수집엔 오디오 불필요 — 음소거(특히 도우인 영상 자동재생 소리 차단).
+  try { win.webContents.setAudioMuted(true); } catch (e) { /* 무시 */ }
+  // 두 종류의 이동을 차단:
+  //  ① 앱 딥링크(bitbrowser://·xhslink앱열기 등 http 아닌 스킴) → OS가 외부 앱 실행 → 차단.
+  //  ② 로그인 리다이렉트(website-login/error·/login) → 게시물이 로드된 뒤 로그인월로 튕기는데,
+  //     이 리다이렉트를 막으면 이미 채워진 __INITIAL_STATE__(수치)가 남아 그대로 수집된다(실측:
+  //     튕기던 살아있는 글들이 수집됨). 삭제된 글은 데이터가 애초에 없어 막아도 noinfo → 정상 판정.
+  const isLoginRedirect = (url) => /\/(website-login|login)\b/i.test(String(url || ''));
+  try {
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    const blockNav = (e, url) => {
+      if (!/^(https?:|about:)/i.test(url) || isLoginRedirect(url)) e.preventDefault();
+    };
+    win.webContents.on('will-navigate', blockNav);
+    win.webContents.on('will-redirect', blockNav);
+  } catch (e) {
+    /* 핸들러 등록 실패는 무시 */
+  }
+  return win;
+}
+
+const LOAD_TIMEOUT_MS = 15000;
+
+// loadURL이 영원히 안 끝나는 페이지(도우인 로그인월 등) 대비 타임아웃.
+// 타임아웃돼도 실패 아님 — 이어지는 폴링이 실제 상태를 판정한다.
+async function loadWithTimeout(win, url, opts) {
+  if (!win || win.isDestroyed()) return; // 사용자가 창을 닫은 뒤 로드 시도 → 조용히 통과
+  try {
+    await Promise.race([win.loadURL(url, opts || {}), sleep(LOAD_TIMEOUT_MS)]);
+  } catch (e) {
+    // 리다이렉트 중단(ERR_ABORTED 등)은 치명 아님 — 폴링으로 실제 상태 판정
+  }
+}
+
+async function loadAndExtract(win, url) {
+  // 창 재사용 대비: 이전 게시물 페이지를 비워 nav 실패 시
+  // 이전 글 수치가 현재 행으로 오염되는 것을 차단.
+  // 타임아웃 필수: 렌더러가 먹통이면 about:blank도 무한 대기 → 워커 프리즈.
+  await loadWithTimeout(win, 'about:blank');
+  // referer를 피드로 지정 — 게시물 직행(referer 없음)은 위험제어 신호가 됨.
+  await loadWithTimeout(win, normalizeXhsUrl(url), { httpReferrer: 'https://www.xiaohongshu.com/explore' });
+  let last = null;
+  for (let i = 0; i < POLL_MAX; i++) {
+    await sleep(POLL_INTERVAL_MS);
+    try {
+      last = await execJs(win, EXTRACT_SCRIPT);
+    } catch (e) {
+      last = { status: 'err', msg: String(e && e.message) };
+    }
+    if (last && last.status === 'ok') return last;
+  }
+  return last || { status: 'noinfo', path: '' };
+}
+
+// 확인불가 사유 요약 (로그 표시용). 로그인월/보안검증 = 세션·위험제어 문제이지 삭제 아님.
+function unknownDetail(res) {
+  if (!res) return '';
+  if (res.status === 'err') return '스크립트 오류';
+  const p = String(res.path || '');
+  // /login(삭제 글·세션만료)과 /website-login/error(봇 탐지)는 둘 다 세션/위험제어 튕김 →
+  // 동일 메시지로 통일해 상위(runner)가 '로그인' 문자열로 튕김을 일관되게 잡게 한다.
+  if (/^\/(website-)?login/.test(p)) return '로그인 페이지로 튕김(세션 만료/차단 의심)';
+  if (/captcha|verify/i.test(p)) return '보안 검증 페이지(위험제어)';
+  return `데이터 없음(${res.host || ''}${p})`;
+}
+
+// 단일 게시물 수집. 반환:
+//  { kind:'ok', like, save, cmt }
+//  { kind:'dead' }
+//  { kind:'unknown', detail }  (수치 유지, 로그만)
+async function collectPost(win, url) {
+  const res = await loadAndExtract(win, url);
+  if (res && res.status === 'ok') {
+    return { kind: 'ok', like: res.like, save: res.save, cmt: res.cmt, author: res.author || null };
+  }
+  if (isDeadNoinfo(res)) return { kind: 'dead' };
+  return { kind: 'unknown', detail: unknownDetail(res) };
+}
+
+// 프로토콜 상대(//host/...) 링크를 https 절대 URL로. 이미 절대면 그대로.
+function toHttps(href) {
+  if (!href) return null;
+  const s = String(href).trim();
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith('//')) return 'https:' + s;
+  return s;
+}
+
+// 도우인 단일 게시물 수집. 반환:
+//  { kind:'ok', like, save, cmt }
+//  { kind:'unknown' }
+// 도우인은 삭제/live 판정이 신뢰 불가라 절대 'dead' 반환 안 함(삭제날짜 오기입 방지).
+async function collectDouyinPost(win, url) {
+  await loadWithTimeout(win, 'about:blank'); // 이전 페이지 잔존 오염 차단(타임아웃 필수: 먹통 렌더러 프리즈 방지)
+  await loadWithTimeout(win, normalizeDouyinUrl(url)); // self URL → /video/<modal_id> (게스트 접근용)
+  for (let i = 0; i < DOUYIN_POLL_MAX; i++) {
+    await sleep(DOUYIN_POLL_INTERVAL_MS);
+    let res = null;
+    try {
+      res = await execJs(win, DOUYIN_EXTRACT_SCRIPT);
+    } catch (e) {
+      continue;
+    }
+    if (res && res.present) {
+      // 게시물 페이지에서 작성자 기본정보도 함께 추출(프로필 방문 불필요).
+      let author = null;
+      try {
+        const a = await execJs(win, DOUYIN_AUTHOR_SCRIPT);
+        if (a) {
+          author = {
+            nickname: a.nick || null,
+            fans: a.fans == null ? null : String(a.fans).trim(), // 사이트 표시 그대로(라벨/근사치 보존)
+            profileUrl: toHttps(a.href),
+          };
+        }
+      } catch (e) {
+        // 작성자 추출 실패는 수치 수집에 영향 없음 — author:null 유지
+      }
+      return {
+        kind: 'ok',
+        like: parseCount(res.like),
+        save: parseCount(res.save),
+        cmt: parseCount(res.cmt),
+        author,
+      };
+    }
+  }
+  // digg 셀렉터가 끝까지 안 나타남 → 판정 불가
+  return { kind: 'unknown' };
+}
+
+// 샤오홍슈 작성자 프로필 방문 → {redId, fans} 또는 null.
+// pending 지속/err → null(조용히 무시). 프로필 URL은 note에서 얻은 xsecToken 필요.
+async function collectXhsAuthorProfile(win, userId, xsecToken) {
+  if (!userId) return null;
+  const token = xsecToken ? encodeURIComponent(xsecToken) : '';
+  const url =
+    `https://www.xiaohongshu.com/user/profile/${encodeURIComponent(userId)}` +
+    `?xsec_token=${token}&xsec_source=pc_note`;
+  await loadWithTimeout(win, url);
+  for (let i = 0; i < 8; i++) {
+    await sleep(600);
+    let r = null;
+    try {
+      r = await execJs(win, XHS_PROFILE_SCRIPT);
+    } catch (e) {
+      continue;
+    }
+    if (r && r.status === 'ok') {
+      return { redId: r.redId || null, fans: r.fans == null ? null : String(r.fans).trim() }; // 라벨 원문 보존("1만+","10+")
+    }
+    if (r && r.status === 'err') return null;
+  }
+  return null;
+}
+
+// 도우인 작성자 프로필 방문 → {douyinId, fans} 또는 null.
+async function collectDouyinAuthorProfile(win, profileUrl) {
+  if (!profileUrl) return null;
+  await loadWithTimeout(win, profileUrl);
+  for (let i = 0; i < 8; i++) {
+    await sleep(600);
+    let r = null;
+    try {
+      r = await execJs(win, DOUYIN_PROFILE_SCRIPT);
+    } catch (e) {
+      continue;
+    }
+    if (r && r.status === 'ok') {
+      return { douyinId: r.douyinId || null, fans: r.fans == null ? null : String(r.fans).trim() }; // 원문 보존
+    }
+    if (r && r.status === 'err') return null;
+  }
+  return null;
+}
+
+// 삭제 확정용 모바일 UA 재확인. 데스크톱 게스트는 삭제 글과 스로틀 모두 /login으로 튕겨
+// 구분이 안 되지만, 모바일 웹은 삭제 글을 /404("currently unavailable")로 명확히 보여준다(실측).
+// 카나리 정상 + 모바일 /404 → 삭제 확정. 콘텐츠가 보이면 살아있음(삭제 아님).
+const MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+const MOBILE_PARTITION = 'xhs-mobile'; // persist 아님 — 상태 없는 일회성 확인용
+
+function makeMobileWindow() {
+  const { BrowserWindow, session } = require('electron');
+  try { session.fromPartition(MOBILE_PARTITION).setUserAgent(MOBILE_UA); } catch (e) { /* 무시 */ }
+  const win = new BrowserWindow({ show: false, webPreferences: { partition: MOBILE_PARTITION, offscreen: false } });
+  try { win.webContents.setUserAgent(MOBILE_UA); } catch (e) { /* 무시 */ }
+  try {
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    const blockNonHttp = (e, url) => {
+      if (!/^(https?:|about:)/i.test(url)) e.preventDefault();
+    };
+    win.webContents.on('will-navigate', blockNonHttp);
+    win.webContents.on('will-redirect', blockNonHttp);
+  } catch (e) { /* 무시 */ }
+  return win;
+}
+
+// 모바일 웹에서 한 URL의 상태를 원시 판독. 반환: 'post'(게시물 정상) | 'gone'(사라짐:
+// /404·"unavailable"·홈 피드로 리다이렉트) | 'ambiguous'(로그인월 등 판정 불가).
+// 실측: 삭제된 글은 모바일에서 /404 또는 홈(xiaohongshu.com/ 热门笔记 피드)으로 튕긴다.
+async function probeMobile(win, url) {
+  try {
+    await loadWithTimeout(win, 'about:blank');
+    await loadWithTimeout(win, url);
+    await sleep(4000);
+    const info = await execJs(win,
+      `({url:location.href, body:(document.body&&document.body.innerText||'').slice(0,300)})`);
+    if (!info) return 'ambiguous';
+    const finalUrl = String(info.url || '');
+    const body = String(info.body || '');
+    // 게시물 정상 표출.
+    if (/discovery\/item|explore\/|\/item\//.test(finalUrl) && body.length > 50) return 'post';
+    // 명시적 삭제 표식.
+    if (/\/404\b/.test(finalUrl) || /currently unavailable|无法浏览|不存在|页面不存在/.test(body)) return 'gone';
+    // 게시물 경로를 벗어나 홈 루트로 리다이렉트(삭제 글의 모바일 대체 동작).
+    if (/^https?:\/\/(www\.)?xiaohongshu\.com\/?(\?|#|$)/.test(finalUrl)) return 'gone';
+    return 'ambiguous';
+  } catch (e) {
+    return 'ambiguous';
+  }
+}
+
+// 모바일 카나리 건강 캐시: 삭제 클러스터를 처리할 때 gone 행마다 카나리를 재probe하면
+// 모바일 로드가 폭증(행당 최대 3회)해 모바일 자체가 스로틀된다. 최근 카나리 정상 결과를
+// 짧게 캐시해 gone 행 확정을 1 probe(대상)만으로 끝낸다.
+let mobileCanaryOkUntil = 0;
+const MOBILE_CANARY_TTL_MS = 60000;
+
+async function mobileHealthy(win) {
+  if (Date.now() < mobileCanaryOkUntil) return true;
+  for (const c of CANARY_URLS) {
+    if ((await probeMobile(win, c)) === 'post') {
+      mobileCanaryOkUntil = Date.now() + MOBILE_CANARY_TTL_MS;
+      return true;
+    }
+  }
+  mobileCanaryOkUntil = 0;
+  return false;
+}
+
+// 삭제 확정: 모바일이 신뢰 권위자다(데스크톱 게스트는 삭제/스로틀 모두 /login으로 튕겨 구분 불가).
+// 대상이 모바일에서 사라졌고(gone) + 모바일이 정상(카나리 post, 캐시됨)이면 →
+// 모바일 자체는 멀쩡한데 이 글만 없어진 것 → 삭제 확정. 모바일도 막히면 스로틀 → 판정 불가.
+// 반환: 'deleted' | 'alive' | 'unknown'
+async function confirmDeletedMobile(win, url) {
+  const target = await probeMobile(win, url);
+  if (target === 'post') return 'alive';
+  if (target === 'ambiguous') return 'unknown';
+  // target === 'gone' → 모바일 건강(캐시된 카나리)으로 삭제 vs 모바일-스로틀 구분.
+  return (await mobileHealthy(win)) ? 'deleted' : 'unknown';
+}
+
+module.exports = {
+  PARTITION,
+  DOUYIN_PARTITION,
+  BETWEEN_POSTS_MS,
+  EXTRACT_SCRIPT,
+  DOUYIN_EXTRACT_SCRIPT,
+  DOUYIN_AUTHOR_SCRIPT,
+  XHS_PROFILE_SCRIPT,
+  DOUYIN_PROFILE_SCRIPT,
+  toHttps,
+  sleep,
+  humanSleep,
+  longBreak,
+  warmupXhs,
+  canaryAlive,
+  rand,
+  LONG_BREAK_EVERY,
+  XHS_RECYCLE_EVERY,
+  XHS_ROTATE_EVERY,
+  DOUYIN_RECYCLE_EVERY,
+  isDouyin,
+  isXhs,
+  isXhsPost,
+  douyinPuzzlePresent,
+  classifyUrl,
+  normalizeDouyinUrl,
+  normalizeXhsUrl,
+  postId,
+  isDeadNoinfo,
+  unknownDetail,
+  parseCount,
+  pickChromeUa,
+  nextXhsPartition,
+  makeCollectorWindow,
+  makeMobileWindow,
+  confirmDeletedMobile,
+  collectPost,
+  collectDouyinPost,
+  collectXhsAuthorProfile,
+  collectDouyinAuthorProfile,
+};
+
+// ---------- 셀프테스트 ----------
+if (require.main === module) {
+  const assert = require('assert');
+
+  assert.strictEqual(isDouyin('https://v.douyin.com/abc'), true);
+  assert.strictEqual(isDouyin('https://www.douyin.com/video/1'), true);
+  assert.strictEqual(isDouyin('https://www.xiaohongshu.com/explore/xyz'), false);
+
+  assert.strictEqual(isXhs('https://xhslink.com/o/23xFKpikwsu'), true);
+  assert.strictEqual(isXhs('https://www.xiaohongshu.com/explore/64abc'), true);
+  assert.strictEqual(isXhs('https://www.douyin.com/video/1'), false);
+  assert.strictEqual(isXhs('https://naver.com/x'), false);
+
+  assert.strictEqual(classifyUrl('https://www.douyin.com/video/1'), 'douyin');
+  assert.strictEqual(classifyUrl('https://xhslink.com/o/abc'), 'xhs');
+  assert.strictEqual(classifyUrl('https://www.xiaohongshu.com/explore/64abc'), 'xhs');
+  assert.strictEqual(classifyUrl('https://blog.naver.com/x'), 'other');
+
+  // normalizeDouyinUrl: self+modal_id → /video/<id>, 표준은 그대로
+  assert.strictEqual(
+    normalizeDouyinUrl('https://www.douyin.com/user/self?from_tab_name=main&modal_id=7649290952070478543&showTab=post'),
+    'https://www.douyin.com/video/7649290952070478543'
+  );
+  assert.strictEqual(
+    normalizeDouyinUrl('https://www.douyin.com/user/self/search/x?aid=1&modal_id=7647437510062327525&type=general'),
+    'https://www.douyin.com/video/7647437510062327525'
+  );
+  assert.strictEqual(
+    normalizeDouyinUrl('https://www.douyin.com/video/123'),
+    'https://www.douyin.com/video/123'
+  );
+
+  // rednote.com(샤오홍슈 해외 도메인) 인식 + 정규화
+  assert.strictEqual(isXhs('https://www.rednote.com/explore/6a6c7'), true);
+  assert.strictEqual(classifyUrl('https://www.rednote.com/explore/6a6c7'), 'xhs');
+  assert.strictEqual(isXhsPost('https://www.rednote.com/explore/6a6c7?xsec_token=A='), true);
+  // xsec_token의 '='가 재인코딩되지 않고 그대로 보존돼야 한다
+  assert.strictEqual(
+    normalizeXhsUrl('https://www.rednote.com/explore/6a6c7?xsec_token=ABfvZ=&xsec_source=pc_user'),
+    'https://www.xiaohongshu.com/explore/6a6c7?xsec_token=ABfvZ=&xsec_source=pc_user'
+  );
+  assert.strictEqual(normalizeXhsUrl('https://rednote.com/explore/abc?x=1'), 'https://www.xiaohongshu.com/explore/abc?x=1');
+  assert.strictEqual(normalizeXhsUrl('https://www.xiaohongshu.com/explore/abc'), 'https://www.xiaohongshu.com/explore/abc');
+  assert.strictEqual(normalizeXhsUrl('https://www.douyin.com/video/1'), 'https://www.douyin.com/video/1');
+  assert.strictEqual(normalizeXhsUrl('https://notrednote.com/explore/abc'), 'https://notrednote.com/explore/abc');
+  assert.strictEqual(normalizeXhsUrl(null), '');
+  
+  assert.strictEqual(postId('https://www.xiaohongshu.com/explore/64abc?x=1'), '64abc');
+
+  assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore' }), true);
+  assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore?source=404' }), true);
+  assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore/64abc' }), false);
+  assert.strictEqual(isDeadNoinfo({ status: 'ok' }), false);
+  assert.strictEqual(isDeadNoinfo(null), false);
+
+  assert.ok(unknownDetail({ status: 'noinfo', path: '/login?redirectPath=x' }).includes('로그인'));
+  assert.ok(unknownDetail({ status: 'noinfo', path: '/web-login/captcha' }).includes('보안 검증'));
+  assert.ok(unknownDetail({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/verify' }).includes('보안 검증'));
+  assert.ok(unknownDetail({ status: 'err', msg: 'x' }).includes('스크립트'));
+  assert.ok(unknownDetail({ status: 'noinfo', host: 'a.com', path: '/x' }).includes('a.com/x'));
+
+  assert.strictEqual(parseCount('1.2万'), 12000);
+  assert.strictEqual(parseCount('3457'), 3457);
+  assert.strictEqual(parseCount('1,234'), 1234);
+  assert.strictEqual(parseCount('12.3万'), 123000);
+  assert.strictEqual(parseCount('1亿'), 100000000);
+  // 한국어 로케일 단위 — 이 버그가 팔로워 이상값 원인이었음
+  assert.strictEqual(parseCount('1.2만'), 12000);
+  assert.strictEqual(parseCount('10만'), 100000);
+  assert.strictEqual(parseCount('1억'), 100000000);
+  assert.strictEqual(parseCount('3천'), 3000);
+  assert.strictEqual(parseCount('1만+'), 10000); // 반올림 라벨의 접미 + 무시
+  // 영어 로케일 단위
+  assert.strictEqual(parseCount('1.5K'), 1500);
+  assert.strictEqual(parseCount('2.6M'), 2600000);
+  assert.strictEqual(parseCount('1B'), 1000000000);
+  assert.strictEqual(parseCount('点赞'), 0);
+  assert.strictEqual(parseCount('收藏'), 0);
+  assert.strictEqual(parseCount('抢首评'), 0);
+  assert.strictEqual(parseCount(''), 0);
+  assert.strictEqual(parseCount(null), 0);
+  assert.strictEqual(parseCount('0'), 0);
+
+  // 작성자 추출 스크립트 문자열 sanity: 인코딩된 중국어 키가 살아있는지
+  assert.ok(DOUYIN_PROFILE_SCRIPT.includes('\\u6296\\u97f3\\u53f7'), 'DOUYIN_PROFILE_SCRIPT에 抖音号 매칭');
+  assert.ok(DOUYIN_AUTHOR_SCRIPT.includes('粉丝'), 'DOUYIN_AUTHOR_SCRIPT에 粉丝 매칭');
+  assert.ok(EXTRACT_SCRIPT.includes('author'), 'EXTRACT_SCRIPT ok 반환에 author 포함');
+  assert.ok(XHS_PROFILE_SCRIPT.includes('redId'), 'XHS_PROFILE_SCRIPT에 redId 추출');
+  assert.ok(DOUYIN_PUZZLE_SCRIPT.includes('captcha'), 'DOUYIN_PUZZLE_SCRIPT에 captcha 감지');
+
+  // toHttps: 프로토콜 상대 → https 절대화
+  assert.strictEqual(toHttps('//www.douyin.com/user/MS4wx'), 'https://www.douyin.com/user/MS4wx');
+  assert.strictEqual(toHttps('https://a.com/x'), 'https://a.com/x');
+  assert.strictEqual(toHttps(null), null);
+  assert.strictEqual(toHttps(''), null);
+
+  // execJs: 렌더러가 응답 없으면(Promise 영구 미해결) 타임아웃으로 null — 무한 정지 방지.
+  // 창이 파괴됐으면 실행 시도조차 안 함.
+  (async () => {
+    const hangWin = { isDestroyed: () => false, webContents: { executeJavaScript: () => new Promise(() => {}) } };
+    assert.strictEqual(await execJs(hangWin, '1', 50), null, '응답 없는 렌더러는 타임아웃 → null');
+    const goneWin = { isDestroyed: () => true, webContents: { executeJavaScript: () => { throw new Error('destroyed'); } } };
+    assert.strictEqual(await execJs(goneWin, '1', 50), null, '파괴된 창은 null');
+    const okWin = { isDestroyed: () => false, webContents: { executeJavaScript: async () => 42 } };
+    assert.strictEqual(await execJs(okWin, '1', 1000), 42, '정상 실행은 결과 반환');
+    console.log('collector.js 셀프테스트 통과');
+  })();
+}

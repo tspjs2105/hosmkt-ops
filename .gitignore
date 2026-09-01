@@ -1,0 +1,16 @@
+# 비밀값 — 절대 커밋 금지
+hosmkt-*.json
+*service*.json
+.clasprc.json
+*.pem
+.env
+# 빌드 산출물
+updater/dist/
+updater/node_modules/
+node_modules/
+*.zip
+*.part*
+*.asar
+# OS/에디터
+.DS_Store
+Thumbs.db
