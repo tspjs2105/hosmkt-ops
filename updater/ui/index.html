@@ -215,9 +215,12 @@
       #runbanner .bcount { font-size: 12px; color: var(--muted); text-align: right; flex: 0 0 auto; white-space: nowrap; }
       #runbanner .bcount b { color: var(--text); font-size: 15px; }
       .bprog { margin-top: 10px; }
-      .bprog-track { height: 6px; background: #eef0f3; border-radius: 4px; overflow: hidden; }
+      .bprog-row { display: flex; align-items: center; gap: 8px; }
+      .bprog-track { flex: 1; height: 8px; background: #eef0f3; border-radius: 4px; overflow: hidden; }
       .bprog-fill { height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .3s; }
+      .bprog-pct { flex: 0 0 auto; font-size: 12px; font-weight: 600; color: var(--accent); min-width: 34px; text-align: right; }
       #runbanner.done .bprog-fill { background: var(--ok); }
+      #runbanner.done .bprog-pct { color: var(--ok); }
       .bchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
       .bchip { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: #fafbfc; }
       .bchip.done { color: var(--ok); border-color: #bfe3cf; background: #eef8f2; }
@@ -337,7 +340,10 @@
           <div class="bsub" id="bnSub"></div>
           <div class="bsites" id="bnSites"></div>
           <div class="bprog" id="bnProg" style="display:none">
-            <div class="bprog-track"><div class="bprog-fill" id="bnFill"></div></div>
+            <div class="bprog-row">
+              <div class="bprog-track"><div class="bprog-fill" id="bnFill"></div></div>
+              <span class="bprog-pct" id="bnPct"></span>
+            </div>
             <div class="bchips" id="bnChips"></div>
           </div>
         </div>
@@ -773,14 +779,35 @@
         $(elId).innerHTML = '<span class="blead">대상</span>' + badge(has('샤오홍슈'), 'xhs', '샤오홍슈') + badge(has('도우인'), 'dy', '도우인');
       }
       function renderChips() {
-        if (bn.months.length <= 1) { $('bnProg').style.display = 'none'; return; }
+        const multi = bn.months.length > 1;
+        const hasHosp = bn.hN > 0;
+        // 단일 월이어도 병원 진행이 잡히면 프로그레스바 노출(요청: 한 달만 돌릴 때도 시각화).
+        if (!multi && !hasHosp) { $('bnProg').style.display = 'none'; return; }
         $('bnProg').style.display = '';
-        $('bnChips').innerHTML = bn.months.map((m, i) => {
-          const cls = i < bn.curIdx ? 'done' : (i === bn.curIdx ? 'now' : '');
-          return '<span class="bchip ' + cls + '">' + m + '</span>';
-        }).join('');
-        const pct = bn.n > 0 ? Math.round((bn.i / bn.n) * 100) : (bn.curIdx >= 0 ? Math.round(((bn.curIdx + 1) / bn.months.length) * 100) : 0);
+        // 월 칩은 기간(멀티 월)일 때만. 단일 월은 칩 없이 바만.
+        if (multi) {
+          $('bnChips').style.display = '';
+          $('bnChips').innerHTML = bn.months.map((m, i) => {
+            const cls = i < bn.curIdx ? 'done' : (i === bn.curIdx ? 'now' : '');
+            return '<span class="bchip ' + cls + '">' + m + '</span>';
+          }).join('');
+        } else {
+          $('bnChips').style.display = 'none';
+          $('bnChips').innerHTML = '';
+        }
+        // 현재 병원 내 행 진행까지 반영해 바가 부드럽게 움직이도록.
+        const rowFrac = bn.rowN > 0 ? Math.min(1, bn.rowI / bn.rowN) : 0;
+        const hospFrac = hasHosp ? Math.min(1, (Math.max(0, bn.hK - 1) + rowFrac) / bn.hN) : 0;
+        let pct;
+        if (multi && bn.months.length > 0) {
+          const base = bn.curIdx >= 0 ? bn.curIdx : Math.max(0, bn.i - 1);
+          pct = Math.round(((base + hospFrac) / bn.months.length) * 100);
+        } else {
+          pct = Math.round(hospFrac * 100);
+        }
+        pct = Math.max(0, Math.min(100, pct));
         $('bnFill').style.width = pct + '%';
+        $('bnPct').textContent = pct + '%';
       }
       function setBannerIdle() {
         const rb = $('runbanner'); rb.className = 'idle';
@@ -823,11 +850,11 @@
         if ((mm = line.match(/^▶ 병원 진행:\s*(.+?)\s*\((\d+)\/(\d+)\)/))) {
           bn.hosp = mm[1].trim(); bn.hK = parseInt(mm[2], 10); bn.hN = parseInt(mm[3], 10);
           bn.rowTab = ''; bn.rowI = 0; bn.rowN = 0;
-          updateHead(); return;
+          updateHead(); renderChips(); return;
         }
         if ((mm = line.match(/^▶ 행 진행:\s*(.+?)\s+(\d+)\/(\d+)\s*$/))) {
           bn.rowTab = mm[1].trim(); bn.rowI = parseInt(mm[2], 10); bn.rowN = parseInt(mm[3], 10);
-          updateHead(); return;
+          updateHead(); renderChips(); return;
         }
         if ((mm = line.match(/^▶\s*(.+?)\s*처리 시작$/))) { bn.hosp = mm[1].trim(); bn.hospN++; updateHead(); return; }
         if (/^\s*\[갱신\]/.test(line)) { bn.updated++; $('bnCount').innerHTML = '<b>' + bn.updated + '</b><br>갱신'; return; }
