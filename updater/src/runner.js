@@ -6,18 +6,31 @@
 const S = require('./sheets');
 const C = require('./collector');
 
-// 게스트 예방적 신원 회전: N게시물마다 새 세션+UA로 갈아 소프트 per-세션 한도를 미리 푼다.
-const XHS_ROTATE_EVERY = 20;
+// 게스트 예방적 신원 회전: N게시물마다 새 세션(빈 쿠키 컨텍스트)+UA로 갈아 세션 한도를 미리 푼다.
+// 1.9.12: 통제 실험 확증 — 차단은 세션(쿠키) 단위 누적 요청 수 기준이며 한도는 세션당 ~33건
+// (404 응답도 포함). 시간 경과·요청 간격·URL 형식·시간대는 변수가 아니고, 새 쿠키 컨텍스트로만
+// 즉시 리셋된다. rotateXhs()가 매번 새 인메모리 파티션(빈 쿠키)을 만들므로, 한도(~33)보다 넉넉히
+// 낮은 25건마다 회전하면 어떤 세션도 한도에 닿지 않아 무한히 이어갈 수 있다(워밍업 1건 여유 포함).
+const XHS_ROTATE_EVERY = 25;
 
-// 반응형 신원 교체: 튕김(dead/login)은 세션 스로틀이 대부분 → 새 신원으로 같은 링크를 재수집.
-const STICKY_FAIL_LIMIT = 4; // 새 세션으로도 이만큼 연속 실패하면 클러스터 → 쿨다운(rotation 폭주 방지)
+// 반응형 신원 교체: 튕김(dead/login)은 세션 한도 도달이 대부분 → 새 신원으로 같은 링크를 재수집.
+const STICKY_FAIL_LIMIT = 4; // 새 세션으로도 이만큼 연속 실패하면 클러스터 → 신원 교체 재판단
 
-// 1.9.11: 연속 차단(짧은 쿨다운 3회 실패) 시 즉시 종료하는 대신 장기 휴식 후 재개한다.
-// IP 위험제어는 시간이 지나면 자동 해제(실측 10~15분+)되므로 늦더라도 완주가 낫다.
-// n번째(1-base) 장기 휴식 시간(ms). 소진되면 null = 실제 차단으로 보고 종료.
-const LONG_REST_STEPS = [15 * 60000, 30 * 60000, 60 * 60000];
-function nextLongRest(n) {
-  return n >= 1 && n <= LONG_REST_STEPS.length ? LONG_REST_STEPS[n - 1] : null;
+// 1.9.12: 새 세션(빈 쿠키)의 카나리마저 이만큼 연속 막히면 세션 한도 문제가 아니라
+// 플랫폼/IP 차단으로 보고 종료. (쿠키 리셋으로 즉시 풀리는 세션 한도와 구분하는 유일 기준)
+const FRESH_BLOCK_LIMIT = 3;
+
+// 1.9.12: 현재 게스트 세션의 xhs 요청 1건 계수 — 게시물·작성자 프로필 모두 서버 요청이라 한도에
+// 똑같이 잡히므로 한 카운터로 센다. XHS_ROTATE_EVERY 도달 시 새 세션으로 교체하고 카운터를 0으로.
+// (모듈로가 아닌 리셋 방식 — 반응형 교체(rotateXhs)가 끼어들어도 주기가 어긋나지 않게.)
+async function bumpXhsRequest(wins, summary, emit) {
+  summary.xhsVisits = (summary.xhsVisits || 0) + 1;
+  summary.sessionReqs = (summary.sessionReqs || 0) + 1;
+  if (summary.sessionReqs >= XHS_ROTATE_EVERY) {
+    await wins.rotateXhs(); // 내부에서 sessionReqs=1(워밍업분)로 리셋
+    summary.rotations = (summary.rotations || 0) + 1;
+    emit(`    게스트 세션 교체(빈 쿠키, ${XHS_ROTATE_EVERY}건 주기 · 누적 ${summary.rotations}회)`);
+  }
 }
 
 // 타겟 재시도(retryList/수동)용 최종 스윕 라운드. 각 라운드 시작 시 새 세션을 확보해 재수집.
@@ -122,8 +135,8 @@ async function run({ config, log, resume = false, journal = null, control = null
     errors: [],
     retryRows: [], // 게스트 튕김으로 확인불가 처리된 xhs 행 — 시간차 재시도 대상
     unresolved: 0, // 모든 재시도(시트 라이트 + 최종 스윕) 후에도 남은 미해결 튕김 행 수
-    freshFailStreak: 0, // 새 세션(신원 교체)으로도 연속 튕긴 횟수 — 임계 도달 시 클러스터 쿨다운
-    clusterCooldowns: 0, // 튕김 클러스터 쿨다운 횟수 — 3회에도 카나리 안 열리면 실제 차단
+    freshFailStreak: 0, // 새 세션(신원 교체)으로도 연속 튕긴 횟수 — 임계 도달 시 클러스터 판정
+    clusterRotations: 0, // 1.9.12: 클러스터에서 새 세션 교체 후에도 카나리 막힌 연속 횟수 — FRESH_BLOCK_LIMIT 도달 시 실제 차단
     runMode, // 'full' | 'incompleteRecheck' | 'incomplete' | 'deletedRecheck' — 실행 스코프
     undeleted: 0, // 재검증에서 오삭제로 밝혀져 삭제날짜를 지운 행 수
     stopped: false,
@@ -258,6 +271,8 @@ async function run({ config, log, resume = false, journal = null, control = null
       try { await C.warmupXhs(nw); } catch (_) { /* 워밍업 실패는 수집에 영향 없음 */ }
       this.xhs = nw;
       if (oldWin && !oldWin.isDestroyed()) { try { oldWin.destroy(); } catch (_) {} }
+      // 1.9.12: 새 세션은 요청 한도 카운터도 0부터 — 워밍업(/explore) 1건은 미리 계수해 둔다.
+      summary.sessionReqs = 1;
     },
     // 도우인 수집창 재생성: 영상 페이지가 무거워 렌더러 힙이 크게 쌓인다. xhs와 동일하게
     // 창 destroy → 새 창.
@@ -306,6 +321,8 @@ async function run({ config, log, resume = false, journal = null, control = null
     } catch (e) {
       /* 워밍업 실패는 수집에 영향 없음 */
     }
+    summary.sessionReqs = 1; // 1.9.12: 첫 세션의 워밍업 1건 계수
+    emit(`게스트 세션 한도 대응: ${XHS_ROTATE_EVERY}건마다 새 세션(빈 쿠키)으로 자동 교체`);
   }
 
   let stopped = false;
@@ -707,13 +724,9 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       emit('    도우인 수집창 재생성(메모리 해제)');
     }
   } else {
-    // 예방적 게스트 신원 교체: N게시물마다 새 세션+UA로 갈아 소프트 per-세션 한도를 미리 풀고
-    // 렌더러 힙 누수도 함께 끊는다(rotateXhs가 새 창 생성+워밍업 후 옛 창 destroy).
-    summary.xhsVisits = (summary.xhsVisits || 0) + 1;
-    if (summary.xhsVisits % XHS_ROTATE_EVERY === 0) {
-      await wins.rotateXhs();
-      emit('    게스트 신원 교체(새 세션+UA)');
-    }
+    // 예방적 게스트 신원 교체: 세션당 xhs 요청 수(게시물+프로필, 404 포함)를 세어 한도 전에
+    // 새 세션(빈 쿠키)으로 갈아탄다. 렌더러 힙 누수도 함께 끊는다(rotateXhs가 새 창 생성+워밍업 후 옛 창 destroy).
+    await bumpXhsRequest(wins, summary, emit);
   }
 
   // 1.9.5: 도우인 리다이렉트 = 요청한 게시물이 아닌 페이지(추천 피드 등)로 이동됨.
@@ -762,55 +775,37 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     await wins.rotateXhs();
     emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 튕김 — 신원 교체(세션+UA) 후 재시도`);
     res = await C.collectPost(wins.ensureXhs(), url).catch(() => ({ kind: 'unknown', detail: '재시도 실패' }));
+    summary.sessionReqs = (summary.sessionReqs || 0) + 1; // 1.9.12: 재시도 요청 계수
     if (res.kind !== 'ok') {
       // 게시물 아닌 링크는 위에서 이미 걸러졌으므로 여기 도달하는 건 게시물뿐.
       // 카나리(확실히 살아있는 글)도 막히면 그 순간 세션/IP throttle → 무더기 오삭제 방지 위해
       // 삭제 보류. 쿨다운으로 IP 압력을 식힌 뒤 재확인, 회복되면 계속 / 반복 실패면 실제 차단 종료.
+      summary.sessionReqs = (summary.sessionReqs || 0) + C.CANARY_URLS.length; // 1.9.12: 카나리 요청 계수(최대치)
       if (!(await C.canaryAlive(wins.ensureXhs()))) {
         summary.freshFailStreak = (summary.freshFailStreak || 0) + 1;
         summary.retryRows.push({ spreadsheetId, tab, r, hospName }); // 확인불가 기록(unresolved 저장용)
         emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)`);
         await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
         if (summary.freshFailStreak >= STICKY_FAIL_LIMIT) {
-          // 즉시 종료 대신 쿨다운으로 IP 압력 완화 후 카나리 회복 확인(rotation 폭주/조기종료 방지).
-          summary.clusterCooldowns = (summary.clusterCooldowns || 0) + 1;
-          const cool = Math.min(90000 + (summary.clusterCooldowns - 1) * 60000, 300000);
-          // 적응형 페이싱: 클러스터가 터질 때마다 페이싱을 한 단계 느리게 내려 남은 구간을 더
-          // 부드럽게 돈다(고정 속도로 갈아 조기 종료되는 대신 완주 확률↑). 사용자가 고른 tier보다
-          // 빨라지진 않으며, 회복해도 내려간 속도는 유지(IP 압력이 남아 있을 수 있어 보수적).
-          const paceBefore = C.PACE.profile;
-          const paceAfter = C.downshiftPacing();
-          const pp = C.PACING_PROFILES[paceAfter];
-          const paceNote = paceAfter !== paceBefore
-            ? ` · 페이싱 ↓ ${pp.label}(게시물 간 ${pp.humanMin / 1000}~${pp.humanMax / 1000}s)`
-            : ` · 페이싱 ${pp.label}(최저 속도)`;
-          emit(`    ⏸ 튕김 클러스터(연속 ${STICKY_FAIL_LIMIT}) — ${Math.round(cool / 1000)}초 쿨다운(${summary.clusterCooldowns})${paceNote}...`);
-          await gatedSleep(cool, control);
+          // 1.9.12: 차단은 세션(쿠키) 누적 요청 수(~33건/세션) 기준이며 시간·간격·대기로는
+          // 풀리지 않고 새 쿠키 컨텍스트(신원 교체)로만 즉시 리셋된다(통제 실험 확증). 따라서
+          // 휴식·쿨다운·페이싱 감속을 쓰지 않고 신원을 교체해 카나리를 재확인한다. 새 세션의
+          // 카나리가 열리면 = 직전 세션이 한도에 닿은 것 → 리셋하고 계속. 새 세션의 카나리마저
+          // 연속 FRESH_BLOCK_LIMIT회 막히면 = 세션 문제 아님(플랫폼/IP) → 그때만 종료.
+          summary.clusterRotations = (summary.clusterRotations || 0) + 1;
+          emit(`    ↻↻ 튕김 클러스터(연속 ${STICKY_FAIL_LIMIT}) — 새 세션(빈 쿠키)으로 교체 후 카나리 재확인(${summary.clusterRotations})`);
           await wins.rotateXhs();
           summary.freshFailStreak = 0;
+          summary.sessionReqs = (summary.sessionReqs || 0) + C.CANARY_URLS.length;
           if (await C.canaryAlive(wins.ensureXhs())) {
-            emit('    → 카나리 정상 — 세션 회복, 계속 진행.');
-            summary.clusterCooldowns = 0;
-          } else if (summary.clusterCooldowns >= 3) {
-            // 1.9.11: 즉시 종료 대신 장기 휴식 사다리(15→30→60분) — IP 스로틀은 시간이 풀어준다.
-            // 휴식 후 신원 교체 + 카나리 재확인, 짧은 쿨다운 사다리를 처음부터 다시 돈다.
-            summary.longRests = (summary.longRests || 0) + 1;
-            const restMs = nextLongRest(summary.longRests);
-            if (restMs == null) {
-              emit(`    ⛔ 장기 휴식 ${LONG_REST_STEPS.length}회에도 카나리 막힘 — 실제 차단. 작업 종료(잠잠할 때 재실행).`);
-              summary.blocked = true;
-              throw blockedErr();
-            }
-            emit(`    ⏸⏸ 연속 차단 — 장기 휴식 ${summary.longRests}/${LONG_REST_STEPS.length}: ${Math.round(restMs / 60000)}분 대기 후 재개 시도(정지 버튼 유효)...`);
-            await gatedSleep(restMs, control);
-            await wins.rotateXhs();
-            summary.clusterCooldowns = 0;
-            if (await C.canaryAlive(wins.ensureXhs())) {
-              emit('    → 장기 휴식 후 카나리 정상 — 세션 회복, 이어서 진행.');
-              summary.longRests = 0; // 회복 시 휴식 예산 리셋(새 차단은 새로 판단)
-            } else {
-              emit('    → 아직 막힘 — 계속 진행하며 재판단(다음 클러스터에서 다시 휴식/종료).');
-            }
+            emit('    → 새 세션 카나리 정상 — 직전 세션 한도 도달분 리셋, 계속 진행.');
+            summary.clusterRotations = 0;
+          } else if (summary.clusterRotations >= FRESH_BLOCK_LIMIT) {
+            emit(`    ⛔ 새 세션 ${FRESH_BLOCK_LIMIT}회 연속 카나리 막힘 — 세션 한도 문제 아님(플랫폼/IP 차단 의심). 작업 종료(잠잠할 때 재실행).`);
+            summary.blocked = true;
+            throw blockedErr();
+          } else {
+            emit('    → 새 세션도 카나리 막힘 — 한 번 더 교체 후 재판단.');
           }
         }
         return;
@@ -820,7 +815,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       // 살아있는 글이 오삭제되던 문제 수정 — 모바일 웹(/404 명시)으로 최종 확정한다.
       // 'deleted'일 때만 삭제 기입, 'alive'는 삭제날짜 복구, 'unknown'은 보류(확인불가).
       summary.freshFailStreak = 0;
-      summary.clusterCooldowns = 0;
+      summary.clusterRotations = 0;
       const verdict = await C.confirmDeletedMobile(wins.ensureMobile(), url);
       if (verdict === 'deleted') {
         emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) — 게스트 접속 불가 + 모바일 /404 확인 → 삭제`);
@@ -978,6 +973,7 @@ async function updateAuthorCells({ wins, row, rowNum, cols, author, url, control
           // 일시 실패(null)는 캐시하지 않음 — 같은 작성자의 다음 행에서 재시도
           if (prof) authorCache.set(key, prof);
           await C.humanSleep();
+          await bumpXhsRequest(wins, summary, emit); // 1.9.12: 프로필도 세션 요청 한도에 계수
         }
         if (prof) {
           id = prof.redId || null;
@@ -1103,12 +1099,14 @@ if (require.main === module) {
     assert.strictEqual(resolveTab('auto'), S.currentMonthTabName());
     assert.strictEqual(resolveTab(null), S.currentMonthTabName());
 
-    // 1.9.11: 장기 휴식 사다리 — 15/30/60분, 소진 시 null(실제 차단 판정)
-    assert.strictEqual(nextLongRest(1), 15 * 60000, '1차 휴식 15분');
-    assert.strictEqual(nextLongRest(2), 30 * 60000, '2차 휴식 30분');
-    assert.strictEqual(nextLongRest(3), 60 * 60000, '3차 휴식 60분');
-    assert.strictEqual(nextLongRest(4), null, '4차는 없음 → 실제 차단 판정');
-    assert.strictEqual(nextLongRest(0), null, '0/음수 방어');
+    // 1.9.12: 예방적 회전 주기는 세션 한도(~33건)보다 낮아야 한다(워밍업 1건 여유 포함).
+    assert.ok(XHS_ROTATE_EVERY < 33, '회전 주기는 세션 한도(~33)보다 낮아야 함');
+    assert.ok(XHS_ROTATE_EVERY + 1 <= 30, '워밍업 포함 세션당 요청이 한도에 여유를 둬야 함');
+    // 삭제(/404·errorCode) vs 차단(/login) 분리 — 삭제는 dead로, 차단은 dead 아님.
+    assert.ok(C.isDeadNoinfo({ status: 'noinfo', path: '/404?source=note&errorCode=-510000' }), '/404 errorCode는 삭제');
+    assert.ok(C.isDeadNoinfo({ status: 'noinfo', path: '/explore?source=404' }), 'explore 홈 튕김은 삭제');
+    assert.ok(!C.isDeadNoinfo({ status: 'noinfo', path: '/login?redirectPath=x' }), '/login은 차단(삭제 아님)');
+    assert.ok(!C.isDeadNoinfo({ status: 'noinfo', path: '/website-login/error' }), 'website-login은 차단(삭제 아님)');
 
     console.log('runner.js 셀프테스트 통과');
   })().catch((e) => {

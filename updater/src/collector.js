@@ -91,7 +91,7 @@ function downshiftPacing() {
   return setPacing(PACING_ORDER[i + 1]);
 }
 const XHS_RECYCLE_EVERY = 15; // 게스트 xhs N게시물마다 수집창 재생성(렌더러 힙 누수 상한)
-const XHS_ROTATE_EVERY = 60; // N게시물마다 게스트 신원(쿠키+UA) 통째 교체 — 소프트 per-게스트 한도 예방 리셋
+// (참고) 게스트 신원 교체 주기는 runner.js XHS_ROTATE_EVERY(1.9.12: 25건, 세션당 ~33건 한도 대응)가 단일 기준.
 const DOUYIN_RECYCLE_EVERY = 8; // 도우인 영상 페이지는 더 무거워 더 자주 재생성
 
 function rand(min, max) {
@@ -275,8 +275,16 @@ function postId(url) {
 // /explore?source=404 또는 게시물 id 없는 /explore 홈 → dead
 function isDeadNoinfo(lastResult) {
   if (!lastResult || lastResult.status !== 'noinfo') return false;
-  const path = String(lastResult.path || '').split('?')[0];
+  const rawPath = String(lastResult.path || '');
+  const path = rawPath.split('?')[0];
+  const query = rawPath.indexOf('?') !== -1 ? rawPath.slice(rawPath.indexOf('?') + 1) : '';
   const segs = path.split('/').filter(Boolean);
+  // 1.9.12: 삭제 게시물의 명시 신호 — 삭제와 차단을 반드시 분리한다(실측: 크롤러가 삭제를
+  // 차단으로 오기록). 삭제는 최종 URL이 /404 이거나 errorCode 쿼리를 달고 오고(예:
+  // /404?source=note&errorCode=-510000), 홈(/explore)으로 튕기기도 한다. 차단은 /login·
+  // /website-login/error 로 튕긴다(→ isDeadNoinfo=false, 상위에서 세션 스로틀로 처리).
+  if (segs[0] === '404') return true;
+  if (/(?:^|&)errorCode=/.test(query)) return true;
   // /explore 경로인데 뒤에 게시물 id가 없음 = 홈으로 튕김
   if (segs.length === 0) return true;
   if (segs[0] === 'explore' && segs.length === 1) return true;
@@ -603,6 +611,7 @@ module.exports = {
   longBreak,
   warmupXhs,
   canaryAlive,
+  CANARY_URLS,
   rand,
   setPacing,
   downshiftPacing,
@@ -610,7 +619,6 @@ module.exports = {
   PACING_ORDER,
   PACE,
   XHS_RECYCLE_EVERY,
-  XHS_ROTATE_EVERY,
   DOUYIN_RECYCLE_EVERY,
   isDouyin,
   isXhs,
@@ -729,6 +737,10 @@ if (require.main === module) {
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore/64abc' }), false);
   assert.strictEqual(isDeadNoinfo({ status: 'ok' }), false);
   assert.strictEqual(isDeadNoinfo(null), false);
+  // 1.9.12: /404·errorCode = 삭제, /login·website-login = 차단(삭제 아님)
+  assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/404?source=note&errorCode=-510000' }), true);
+  assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/login?redirectPath=x' }), false);
+  assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/website-login/error' }), false);
 
   assert.ok(unknownDetail({ status: 'noinfo', path: '/login?redirectPath=x' }).includes('로그인'));
   assert.ok(unknownDetail({ status: 'noinfo', path: '/web-login/captcha' }).includes('보안 검증'));
