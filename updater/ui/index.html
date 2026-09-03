@@ -226,6 +226,19 @@
       .bchip.done { color: var(--ok); border-color: #bfe3cf; background: #eef8f2; }
       .bchip.now { color: #fff; background: var(--accent); border-color: var(--accent); font-weight: 600; }
       .bchip.now::before { content: "▶ "; }
+      /* ── 작업 큐 (1.8.8) ── */
+      .qstrip { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: #fafbfc; }
+      .qstrip .qhead { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+      .qstrip .qhead .qtitle { font-weight: 600; color: var(--text); }
+      .qstrip .bchips { margin-top: 6px; }
+      .qlist { display: flex; flex-direction: column; gap: 6px; }
+      .qrow { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: 13px; }
+      .qrow .qnum { flex: 0 0 auto; font-weight: 600; color: var(--muted); }
+      .qrow .qname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .qrow .qmode { flex: 0 0 auto; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+      .qrow button { padding: 2px 8px; font-size: 12px; }
+      .qbtns { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+      .qempty { font-size: 12px; color: var(--muted); padding: 4px 0; }
       /* 기간 지정 박스 */
       .range-box { display: none; align-items: center; gap: 8px; margin-top: 4px; padding: 10px 12px; background: #f8faff; border: 1px dashed #c7d6f7; border-radius: 8px; }
       .range-box.on { display: flex; }
@@ -304,6 +317,17 @@
               <div id="hospitalList"></div>
             </div>
             <div class="row">
+              <label class="lbl">작업 큐</label>
+              <div style="flex:1; min-width:0">
+                <div class="qlist" id="queueList"></div>
+                <div class="qbtns">
+                  <button id="qAddBtn">＋ 현재 설정을 큐에 추가</button>
+                  <button id="qRunBtn" class="primary" style="display:none">큐 실행</button>
+                </div>
+                <div class="hint" style="margin-top:6px">위에서부터 한 작업씩 순차 실행합니다(동시 실행 없음 — 차단 위험 증가 없음). 마스터·대상 탭·실행 범위를 맞춘 뒤 추가하세요. 병원 선택은 큐에 저장되지 않으며 모든 병원이 대상입니다.</div>
+              </div>
+            </div>
+            <div class="row">
               <label class="lbl">서비스 계정 키</label>
               <button id="pickKey">파일 선택…</button>
               <span class="path" id="keyPath">선택된 파일 없음</span>
@@ -345,6 +369,15 @@
               <span class="bprog-pct" id="bnPct"></span>
             </div>
             <div class="bchips" id="bnChips"></div>
+          </div>
+          <!-- 1.8.8: 작업 큐 전체 진행 스트립 -->
+          <div class="qstrip" id="bnQueue" style="display:none">
+            <div class="qhead"><span class="qtitle">작업 큐 전체 진행</span><span id="bnQLabel"></span></div>
+            <div class="bprog-row">
+              <div class="bprog-track"><div class="bprog-fill" id="bnQFill"></div></div>
+              <span class="bprog-pct" id="bnQPct"></span>
+            </div>
+            <div class="bchips" id="bnQChips"></div>
           </div>
         </div>
         <div class="bcount" id="bnCount"></div>
@@ -402,6 +435,8 @@
         $('rangeBox').classList.toggle('on', savedTab === 'range');
         $('keyPath').textContent = cfg.serviceKeyPath || '선택된 파일 없음';
         $('clientEmail').innerHTML = cfg.clientEmail ? '공유 대상: <b>' + cfg.clientEmail + '</b>' : '';
+        curQueue = Array.isArray(cfg.queue) ? cfg.queue.slice() : [];
+        renderQueueList();
         syncRunEnabled();
       }
 
@@ -771,8 +806,102 @@
         syncEndMonthVis();
       }
 
+      // ── 작업 큐 관리 (1.8.8) ──
+      let curQueue = [];
+      const MODE_SHORT = { full: '전체', incompleteRecheck: '미완+삭제재검', incomplete: '미완성만', deletedRecheck: '삭제 전수 재검' };
+      function jobTabLabel(cfg) {
+        const t = cfg.masterTab || '';
+        if (t === 'auto') return '자동(현재 월)';
+        if (t === 'all') return '전체 탭';
+        if (t === 'range') {
+          const sy = cfg.rangeStartYear, sm = cfg.rangeStartMonth || 1;
+          const start = (sy ? (String(sy).slice(-2) + '년 ') : '') + sm + '월';
+          if (cfg.rangeEndMode === 'fixed' && cfg.rangeEndYear) {
+            return start + '~' + String(cfg.rangeEndYear).slice(-2) + '년 ' + (cfg.rangeEndMonth || 12) + '월';
+          }
+          return start + '~현재';
+        }
+        return t || '(탭 미선택)';
+      }
+      function saveQueue() { window.api.saveConfig({ queue: curQueue }); renderQueueList(); }
+      function renderQueueList() {
+        const box = $('queueList');
+        if (!curQueue.length) {
+          box.innerHTML = '<div class="qempty">등록된 작업이 없습니다. 마스터·대상 탭·실행 범위를 맞춘 뒤 아래 버튼으로 추가하세요.</div>';
+        } else {
+          box.innerHTML = '';
+          curQueue.forEach((j, i) => {
+            const row = document.createElement('div');
+            row.className = 'qrow';
+            const num = document.createElement('span'); num.className = 'qnum'; num.textContent = (i + 1) + '.';
+            const name = document.createElement('span'); name.className = 'qname'; name.textContent = j.name || '작업';
+            const mode = document.createElement('span'); mode.className = 'qmode'; mode.textContent = MODE_SHORT[j.runMode] || j.runMode || '';
+            const up = document.createElement('button'); up.textContent = '↑'; up.title = '위로';
+            up.addEventListener('click', () => { if (i > 0) { curQueue.splice(i - 1, 0, curQueue.splice(i, 1)[0]); saveQueue(); } });
+            const down = document.createElement('button'); down.textContent = '↓'; down.title = '아래로';
+            down.addEventListener('click', () => { if (i < curQueue.length - 1) { curQueue.splice(i + 1, 0, curQueue.splice(i, 1)[0]); saveQueue(); } });
+            const del = document.createElement('button'); del.textContent = '✕'; del.title = '삭제';
+            del.addEventListener('click', () => { curQueue.splice(i, 1); saveQueue(); });
+            row.appendChild(num); row.appendChild(name); row.appendChild(mode);
+            row.appendChild(up); row.appendChild(down); row.appendChild(del);
+            box.appendChild(row);
+          });
+        }
+        $('qRunBtn').style.display = curQueue.length && !uiRunning ? '' : 'none';
+      }
+      $('qAddBtn').addEventListener('click', async () => {
+        const cfg = await window.api.getConfig();
+        if (!cfg.masterSheetId) { alert('마스터 시트를 먼저 선택하세요.'); return; }
+        if (!cfg.masterTab) { alert('대상 탭을 먼저 선택하세요(탭 불러오기 후 선택).'); return; }
+        const master = (curMasters.find((m) => m.id === cfg.masterSheetId) || {}).name || '(이름 없음)';
+        const job = {
+          name: master + ' · ' + jobTabLabel(cfg) + ' · ' + (MODE_SHORT[cfg.runMode] || cfg.runMode || '전체'),
+          masterSheetId: cfg.masterSheetId,
+          masterTab: cfg.masterTab,
+          rangeStartYear: cfg.rangeStartYear, rangeStartMonth: cfg.rangeStartMonth,
+          rangeEndMode: cfg.rangeEndMode, rangeEndYear: cfg.rangeEndYear, rangeEndMonth: cfg.rangeEndMonth,
+          runMode: cfg.runMode || 'full',
+        };
+        curQueue.push(job);
+        saveQueue();
+      });
+      $('qRunBtn').addEventListener('click', () => window.api.runQueue());
+      let uiRunning = false;
+      window.api.onRunState((state) => {
+        uiRunning = !!(state && state.running);
+        $('qAddBtn').disabled = uiRunning;
+        $('qRunBtn').style.display = curQueue.length && !uiRunning ? '' : 'none';
+      });
+
       // ── 진행 배너 상태 ──
-      const bn = { months: [], curIdx: -1, mode: '', sites: '', hosp: '', hospN: 0, updated: 0, done: false, i: 0, n: 0, hK: 0, hN: 0, rowTab: '', rowI: 0, rowN: 0 };
+      const bn = { months: [], curIdx: -1, mode: '', sites: '', hosp: '', hospN: 0, updated: 0, done: false, i: 0, n: 0, hK: 0, hN: 0, rowTab: '', rowI: 0, rowN: 0, qJobs: [], qIdx: -1, qFin: 0 };
+      // 현재 단일 실행(작업 1개)의 진행률 0..1 — 월(기간)·병원·행 진행을 합성.
+      function runFrac() {
+        const rowFrac = bn.rowN > 0 ? Math.min(1, bn.rowI / bn.rowN) : 0;
+        const hospFrac = bn.hN > 0 ? Math.min(1, (Math.max(0, bn.hK - 1) + rowFrac) / bn.hN) : 0;
+        if (bn.months.length > 1) {
+          const base = bn.curIdx >= 0 ? bn.curIdx : Math.max(0, bn.i - 1);
+          return Math.min(1, (base + hospFrac) / bn.months.length);
+        }
+        return hospFrac;
+      }
+      // 1.8.8: 작업 큐 전체 진행 스트립 — 완료 작업 수 + 현재 작업 내부 진행률 합성.
+      function renderQueueStrip() {
+        const box = $('bnQueue');
+        if (!bn.qJobs.length) { box.style.display = 'none'; return; }
+        box.style.display = '';
+        const N = bn.qJobs.length;
+        const running = bn.qIdx >= bn.qFin; // 현재 진행 중 작업 존재 여부
+        const frac = Math.min(1, (bn.qFin + (running ? runFrac() : 0)) / N);
+        const pct = Math.round(frac * 100);
+        $('bnQFill').style.width = pct + '%';
+        $('bnQPct').textContent = pct + '%';
+        $('bnQLabel').textContent = bn.qFin >= N ? '모든 작업 완료' : ('작업 ' + Math.min(bn.qIdx + 1, N) + '/' + N + (bn.qJobs[bn.qIdx] ? ' · ' + bn.qJobs[bn.qIdx] : ''));
+        $('bnQChips').innerHTML = bn.qJobs.map((j, i) => {
+          const cls = i < bn.qFin ? 'done' : (i === bn.qIdx && running ? 'now' : '');
+          return '<span class="bchip ' + cls + '">' + esc(j) + '</span>';
+        }).join('');
+      }
       function renderSites(elId, label) {
         const has = (k) => (label || '').indexOf(k) !== -1;
         const badge = (on, cls, name) => '<span class="bsite ' + (on ? cls : 'off') + '"><span class="bb"></span>' + name + '</span>';
@@ -796,24 +925,17 @@
           $('bnChips').innerHTML = '';
         }
         // 현재 병원 내 행 진행까지 반영해 바가 부드럽게 움직이도록.
-        const rowFrac = bn.rowN > 0 ? Math.min(1, bn.rowI / bn.rowN) : 0;
-        const hospFrac = hasHosp ? Math.min(1, (Math.max(0, bn.hK - 1) + rowFrac) / bn.hN) : 0;
-        let pct;
-        if (multi && bn.months.length > 0) {
-          const base = bn.curIdx >= 0 ? bn.curIdx : Math.max(0, bn.i - 1);
-          pct = Math.round(((base + hospFrac) / bn.months.length) * 100);
-        } else {
-          pct = Math.round(hospFrac * 100);
-        }
-        pct = Math.max(0, Math.min(100, pct));
+        const pct = Math.max(0, Math.min(100, Math.round(runFrac() * 100)));
         $('bnFill').style.width = pct + '%';
         $('bnPct').textContent = pct + '%';
+        renderQueueStrip(); // 큐 실행 중이면 전체 큐 진행도 함께 갱신
       }
       function setBannerIdle() {
         const rb = $('runbanner'); rb.className = 'idle';
         $('bnHead').innerHTML = '<span style="color:var(--muted)">대기 중</span>';
         $('bnSub').textContent = '';
         $('bnProg').style.display = 'none';
+        $('bnQueue').style.display = 'none';
         $('bnCount').textContent = '';
       }
       function bannerLog(rawLine) {
@@ -826,8 +948,38 @@
           renderErrors([]); // 이전 실행 오류 패널 초기화
           bn.months = []; bn.curIdx = -1; bn.mode = ''; bn.hosp = ''; bn.hospN = 0; bn.updated = 0; bn.done = false; bn.i = 0; bn.n = 0;
           bn.hK = 0; bn.hN = 0; bn.rowTab = ''; bn.rowI = 0; bn.rowN = 0;
+          bn.qJobs = []; bn.qIdx = -1; bn.qFin = 0; $('bnQueue').style.display = 'none';
           rb.className = ''; $('bnHead').textContent = '실행 준비 중…'; $('bnSub').textContent = '';
           $('bnProg').style.display = 'none'; $('bnCount').innerHTML = '<b>0</b><br>갱신';
+          return;
+        }
+        // ── 1.8.8: 작업 큐 마커 ──
+        if ((mm = line.match(/^▶ 큐 계획:\s*\[(.*)\]\s*$/))) {
+          bn.qJobs = mm[1].split(',').map((x) => x.trim()).filter(Boolean);
+          bn.qIdx = -1; bn.qFin = 0;
+          renderQueueStrip();
+          return;
+        }
+        if ((mm = line.match(/^▶ 큐 작업:\s*(.+?)\s*\((\d+)\/(\d+)\)/))) {
+          bn.qIdx = parseInt(mm[2], 10) - 1;
+          // 새 작업 시작 — 이전 작업의 월/병원/행 상태 초기화(작업별 배너 리셋).
+          bn.months = []; bn.curIdx = -1; bn.mode = ''; bn.hosp = ''; bn.hospN = 0; bn.i = 0; bn.n = 0;
+          bn.hK = 0; bn.hN = 0; bn.rowTab = ''; bn.rowI = 0; bn.rowN = 0;
+          $('bnProg').style.display = 'none';
+          $('bnHead').innerHTML = '큐 작업 <span class="bmonth">' + esc(mm[1].trim()) + '</span> 준비 중…';
+          $('bnSub').textContent = '';
+          renderQueueStrip();
+          return;
+        }
+        if (/^▶ 큐 작업 (완료|실패):/.test(line)) {
+          bn.qFin = Math.min(bn.qJobs.length, bn.qIdx + 1);
+          renderQueueStrip();
+          return;
+        }
+        if (/^===\s*큐 완료/.test(line)) {
+          bn.qFin = bn.qJobs.length;
+          renderQueueStrip();
+          setBannerDone();
           return;
         }
         if ((mm = line.match(/^▶ 대상 사이트:\s*(.+)$/))) { bn.sites = mm[1].trim(); renderSites('bnSites', bn.sites); return; }
@@ -879,6 +1031,15 @@
       function setBannerDone() {
         if (bn.done) return; bn.done = true;
         const rb = $('runbanner'); rb.className = 'done';
+        if (bn.qJobs.length) {
+          // 작업 큐 완료 — 큐 스트립은 100% 상태로 남겨 전체 그림을 보여준다.
+          $('bnHead').innerHTML = '<span class="bmonth">작업 큐</span> ' + bn.qFin + '/' + bn.qJobs.length + '개 작업 완료';
+          $('bnSub').textContent = '';
+          $('bnProg').style.display = 'none';
+          renderQueueStrip();
+          $('bnCount').innerHTML = '<b>완료</b>';
+          return;
+        }
         const label = bn.months.length > 1 ? (bn.months[0] + '~' + bn.months[bn.months.length - 1]) : (bn.months[0] || '');
         const tag = bn.mode ? '<span class="bmodetag">' + bn.mode + '</span>' : '';
         $('bnHead').innerHTML = (label ? '<span class="bmonth">' + label + '</span> 수집 완료 ' : '수집 완료 ') + tag;

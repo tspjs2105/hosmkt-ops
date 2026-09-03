@@ -243,7 +243,102 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
   }
 }
 
+// 1.8.8: 순차 작업 큐 — 등록된 작업(마스터·대상 탭/기간·실행 범위)을 위에서부터 한 개씩 실행.
+// 동시 실행 없음: 기존 차단 회피 페이싱이 그대로 유지된다. 각 작업은 저널 없이(fresh) 돈다.
+async function executeQueue() {
+  if (isRunning) {
+    sendLog('이미 실행 중입니다.');
+    return { ok: false, error: '이미 실행 중' };
+  }
+  const base = loadConfig();
+  const jobs = (Array.isArray(base.queue) ? base.queue : []).filter((j) => j && j.masterSheetId);
+  if (!jobs.length) {
+    sendLog('작업 큐가 비어 있습니다 — 설정에서 "현재 설정을 큐에 추가"로 등록하세요.');
+    return { ok: false, error: '큐 비어 있음' };
+  }
+  isRunning = true;
+  currentControl = { stopped: false };
+  currentRunLogPath = path.join(logsDir(), `queue-${fileStamp()}.txt`);
+  sendRunState();
+  sendLog('=== 실행 시작 (작업 큐) ===');
+  sendLog(`▶ 큐 계획: [${jobs.map((j) => j.name || '작업').join(', ')}]`);
+  const results = [];
+  try {
+    for (let i = 0; i < jobs.length; i++) {
+      if (currentControl.stopped) {
+        sendLog(`큐 중단 — 남은 작업 ${jobs.length - i}개 건너뜀.`);
+        break;
+      }
+      const job = jobs[i];
+      const jobName = job.name || `작업 ${i + 1}`;
+      sendLog(`▶ 큐 작업: ${jobName} (${i + 1}/${jobs.length})`);
+      const runMode = ['full', 'incompleteRecheck', 'incomplete', 'deletedRecheck'].includes(job.runMode) ? job.runMode : 'full';
+      const cfg = {
+        ...base,
+        masterSheetId: job.masterSheetId,
+        masterTab: job.masterTab != null ? job.masterTab : base.masterTab,
+        rangeStartYear: job.rangeStartYear != null ? job.rangeStartYear : base.rangeStartYear,
+        rangeStartMonth: job.rangeStartMonth != null ? job.rangeStartMonth : base.rangeStartMonth,
+        rangeEndMode: job.rangeEndMode != null ? job.rangeEndMode : base.rangeEndMode,
+        rangeEndYear: job.rangeEndYear != null ? job.rangeEndYear : base.rangeEndYear,
+        rangeEndMonth: job.rangeEndMonth != null ? job.rangeEndMonth : base.rangeEndMonth,
+        runMode,
+      };
+      try {
+        const summary = await runner.run({
+          config: cfg, log: sendLog, resume: false, journal: null, control: currentControl,
+          only: null, onlyTabs: null, runMode, notify: null, lastDouyinUrl: loadState().lastDouyinUrl,
+        });
+        if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
+        const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
+        sendLog(`▶ 큐 작업 완료: ${jobName} — 갱신 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted}${undelTag} · 오류 ${summary.errors.length}건`);
+        results.push({ name: jobName, summary });
+        if (summary.stopped) {
+          sendLog('정지 요청 — 큐 종료.');
+          break;
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        sendLog(`▶ 큐 작업 실패: ${jobName} — ${msg}`);
+        results.push({ name: jobName, error: msg });
+        if (err && err.code === 'NO_SITES') break; // 전역 문제 — 다음 작업도 동일 실패
+      }
+    }
+  } finally {
+    const doneN = results.filter((r) => r.summary).length;
+    const totalUpdated = results.reduce((n, r) => n + (r.summary ? r.summary.updatedCells : 0), 0);
+    const totalUndel = results.reduce((n, r) => n + (r.summary ? (r.summary.undeleted || 0) : 0), 0);
+    const allErrors = [];
+    results.forEach((r) => {
+      if (r.summary) r.summary.errors.forEach((e) => allErrors.push(`[${r.name}] ${e}`));
+      else allErrors.push(`[${r.name}] ${r.error}`);
+    });
+    const undelTag = totalUndel > 0 ? ` · 삭제복구 ${totalUndel}` : '';
+    notify('HosMKT 큐 완료', `작업 ${doneN}/${jobs.length} · 갱신 ${totalUpdated}${undelTag}${allErrors.length ? ` · 오류 ${allErrors.length}건` : ''}`);
+    sendLog(`=== 큐 완료: 작업 ${doneN}/${jobs.length} · 갱신 셀 ${totalUpdated}${undelTag} ===`);
+    if (allErrors.length) {
+      sendLog(`── 오류 ${allErrors.length}건 ──`);
+      allErrors.forEach((e, i) => sendLog(`  ${i + 1}. ${e}`));
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const agg = (k) => results.reduce((n, r) => n + (r.summary ? (r.summary[k] || 0) : 0), 0);
+      mainWindow.webContents.send('run-summary', {
+        queue: true, jobsDone: doneN, jobsTotal: jobs.length,
+        updatedCells: totalUpdated, undeleted: totalUndel, errors: allErrors,
+        hospitals: agg('hospitals'), newDeleted: agg('newDeleted'), deadRows: agg('deadRows'), skipped: agg('skipped'),
+      });
+    }
+    isRunning = false;
+    currentControl = null;
+    currentRunLogPath = null;
+    sendRunState();
+  }
+  return { ok: true };
+}
+
 // ---------- IPC ----------
+ipcMain.handle('run-queue', () => executeQueue());
+
 ipcMain.handle('get-config', () => {
   const cfg = loadConfig();
   return { ...cfg, clientEmail: cfg.serviceKeyPath ? readServiceEmail(cfg.serviceKeyPath) : '' };

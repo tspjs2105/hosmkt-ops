@@ -16,6 +16,10 @@ const DEFAULTS = {
   masterSheetId: '17kM5Y8pDEsbfOfx_06labexKV2-13CzhrF2FKfAsjYk',
   // 1.8.3: 마스터 시트 프리셋 목록 [{name, id}] — UI 드롭다운으로 선택. masterSheetId가 활성 마스터.
   masters: [],
+  // 1.8.8: 순차 작업 큐 [{name, masterSheetId, masterTab, rangeStartYear, rangeStartMonth,
+  //         rangeEndMode, rangeEndYear, rangeEndMonth, runMode}] — 위에서부터 한 작업씩 순차 실행.
+  //         동시 실행 없음(차단 회피 페이싱 유지). 병원 선택은 저장하지 않음(전체 대상).
+  queue: [],
   masterTab: '', // 빈 값 = 현재 월 탭 자동
   rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
   rangeStartMonth: 1,     // 기간 시작 월(1~12)
@@ -41,6 +45,7 @@ function mergeDefaults(saved) {
   if (!merged.serviceKeyPath) merged.serviceKeyPath = DEFAULTS.serviceKeyPath;
   if (!Array.isArray(merged.loginSites)) merged.loginSites = [];
   if (!Array.isArray(merged.masters)) merged.masters = [];
+  if (!Array.isArray(merged.queue)) merged.queue = [];
   return merged;
 }
 
