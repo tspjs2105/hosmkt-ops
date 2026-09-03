@@ -346,6 +346,11 @@
               <button id="checkUpdateBtn">지금 확인</button>
               <span class="path" id="curVerLabel"></span>
             </div>
+            <div class="row">
+              <label class="lbl" for="statusSheetId">상태 공유</label>
+              <input type="text" id="statusSheetId" placeholder="상태 시트 ID 또는 URL (비우면 공유 안 함)" style="max-width:340px" />
+              <span class="path">실행 진행률을 이 시트에 30초마다 기록 → 웹 대시보드에서 표시</span>
+            </div>
           </div>
           <div class="hint">마스터·병원 시트 모두에 위 이메일을 편집자로 공유하세요. 변경 즉시 저장됩니다.</div>
         </section>
@@ -450,6 +455,7 @@
         curQueue = Array.isArray(cfg.queue) ? cfg.queue.slice() : [];
         renderQueueList();
         $('updateRepo').value = cfg.updateRepo || '';
+        $('statusSheetId').value = cfg.statusSheetId || '';
         $('curVerLabel').textContent = cfg.appVersion ? '현재 v' + cfg.appVersion : '';
         syncRunEnabled();
       }
@@ -499,6 +505,12 @@
         if (m) v = m[1].replace(/\.git$/, '');
         e.target.value = v;
         window.api.saveConfig({ updateRepo: v });
+      });
+      // 1.9.0: 상태 공유 시트 저장(URL 붙여넣기 → /d/<ID> 추출)
+      $('statusSheetId').addEventListener('change', (e) => {
+        const v = extractSheetId(e.target.value);
+        e.target.value = v;
+        window.api.saveConfig({ statusSheetId: v });
       });
       $('checkUpdateBtn').addEventListener('click', async () => {
         const v = String($('updateRepo').value || '').trim();

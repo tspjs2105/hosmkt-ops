@@ -22,6 +22,8 @@ const DEFAULTS = {
   queue: [],
   // 1.8.9: 업데이트 확인용 GitHub 공개 저장소 "owner/repo". 빈 값이면 확인 안 함.
   updateRepo: '',
+  // 1.9.0: 실행 상태 공유용 시트 ID. 빈 값이면 상태 공유 안 함(기존과 동일 동작).
+  statusSheetId: '',
   masterTab: '', // 빈 값 = 현재 월 탭 자동
   rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
   rangeStartMonth: 1,     // 기간 시작 월(1~12)

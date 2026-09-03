@@ -28,6 +28,7 @@ const { readServiceEmail, makeSheetsClient, getSheetTabs, todayIso, getMasterHos
 const runner = require('./src/runner');
 const journal = require('./src/journal');
 const updater = require('./src/updater');
+const statusReporter = require('./src/status-reporter');
 
 let mainWindow = null;
 let cronJob = null;
@@ -107,6 +108,28 @@ function sendLog(msg) {
   if (currentRunLogPath) {
     try { fs.appendFileSync(currentRunLogPath, `[${hms()}] ${msg}\n`, 'utf8'); } catch (e) { /* 무시 */ }
   }
+  // 1.9.0: 상태 리포터에 진행 마커 전달(활성 시). 예외는 절대 밖으로 안 나가게.
+  if (statusRep) { try { statusRep.feedLine(msg); } catch (e) { /* 무시 */ } }
+}
+
+// 1.9.0: 실행 상태 리포터(외부 대시보드용). 실행/큐 시작 시 생성, 종료 시 finish.
+let statusRep = null;
+function startStatusReporter(cfg, modeLabel) {
+  statusRep = null;
+  if (!cfg.statusSheetId || !cfg.serviceKeyPath) return;
+  try {
+    const sheets = makeSheetsClient(cfg.serviceKeyPath);
+    statusRep = statusReporter.makeReporter({ sheets, spreadsheetId: cfg.statusSheetId, version: app.getVersion(), log: sendLog });
+    statusRep.start(modeLabel);
+  } catch (e) {
+    statusRep = null;
+    sendLog(`[상태공유] 시작 실패(무시): ${e && e.message ? e.message : e}`);
+  }
+}
+async function finishStatusReporter(finalState, counters) {
+  const rep = statusRep;
+  statusRep = null;
+  if (rep) { try { await rep.finish(finalState, counters); } catch (e) { /* 무시 */ } }
 }
 
 function notify(title, body) {
@@ -204,6 +227,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
   try {
     const cfg = loadConfig();
     const runMode = ['full', 'incompleteRecheck', 'incomplete', 'deletedRecheck'].includes(cfg.runMode) ? cfg.runMode : 'full';
+    startStatusReporter(cfg, runMode); // 1.9.0: 외부 상태 공유(설정 시)
     const summary = await runner.run({
       config: cfg, log: sendLog, resume, journal, control: currentControl, only, onlyTabs, runMode,
       notify, lastDouyinUrl: loadState().lastDouyinUrl,
@@ -225,6 +249,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
       summary.errors.forEach((e, i) => sendLog(`  ${i + 1}. ${e}`));
     }
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('run-summary', summary);
+    await finishStatusReporter(summary.stopped ? '정지' : '완료', { updatedCells: summary.updatedCells, undeleted: summary.undeleted || 0, errors: summary.errors.length });
     return { ok: true, summary };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
@@ -235,6 +260,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
       notify('HosMKT 갱신 실패', msg);
       sendLog(`실패: ${msg}`);
     }
+    await finishStatusReporter('실패', {});
     return { ok: false, error: msg };
   } finally {
     isRunning = false;
@@ -261,6 +287,7 @@ async function executeQueue() {
   currentControl = { stopped: false };
   currentRunLogPath = path.join(logsDir(), `queue-${fileStamp()}.txt`);
   sendRunState();
+  startStatusReporter(base, '작업 큐'); // 1.9.0: 외부 상태 공유(설정 시)
   sendLog('=== 실행 시작 (작업 큐) ===');
   sendLog(`▶ 큐 계획: [${jobs.map((j) => j.name || '작업').join(', ')}]`);
   const results = [];
@@ -329,6 +356,8 @@ async function executeQueue() {
         hospitals: agg('hospitals'), newDeleted: agg('newDeleted'), deadRows: agg('deadRows'), skipped: agg('skipped'),
       });
     }
+    const qStopped = currentControl && currentControl.stopped;
+    await finishStatusReporter(qStopped ? '정지' : (doneN === jobs.length ? '완료' : '일부 완료'), { updatedCells: totalUpdated, undeleted: totalUndel, errors: allErrors.length });
     isRunning = false;
     currentControl = null;
     currentRunLogPath = null;
