@@ -726,11 +726,37 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
         }
         return;
       }
-      // 카나리 정상 + 게시물인데 세션+UA 교체해도 접속 불가 → 삭제 확정(규칙 C).
+      // 카나리 정상 + 게시물인데 세션+UA 교체해도 접속 불가.
+      // 1.8.1: 데스크톱 게스트 튕김만으로는 삭제·만료 xsec_token·로그인월을 구분할 수 없어
+      // 살아있는 글이 오삭제되던 문제 수정 — 모바일 웹(/404 명시)으로 최종 확정한다.
+      // 'deleted'일 때만 삭제 기입, 'alive'는 삭제날짜 복구, 'unknown'은 보류(확인불가).
       summary.freshFailStreak = 0;
       summary.clusterCooldowns = 0;
-      emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) — 세션+UA 교체·카나리 정상인데 접속 불가 → 삭제`);
-      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+      const verdict = await C.confirmDeletedMobile(wins.ensureMobile(), url);
+      if (verdict === 'deleted') {
+        emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) — 게스트 접속 불가 + 모바일 /404 확인 → 삭제`);
+        await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+        return;
+      }
+      if (verdict === 'alive') {
+        // 모바일에서는 정상 표출 = 살아있는 글(게스트 접근만 막힌 상태: 만료 토큰/로그인월).
+        // 잘못 찍힌 삭제날짜가 있으면 지워서 복구하고, 수치는 읽을 수 없으므로 유지.
+        const hadDeleted = cols.deleted !== -1 && String((row[cols.deleted] && row[cols.deleted].value) || '').trim();
+        if (hadDeleted) {
+          await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, '');
+          summary.undeleted = (summary.undeleted || 0) + 1;
+          emit(`    [삭제복구] [${hospName}] ${tab}!${rowNum} (${pid}) 모바일 확인 살아있음 → 삭제날짜 지움(수치 유지)`);
+        } else {
+          emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 살아있음(모바일 확인) — 게스트 접근만 막힘, 수치 유지`);
+        }
+        summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        return;
+      }
+      // verdict === 'unknown' — 모바일도 판정 불가(모바일 스로틀 등) → 삭제 보류, 확인불가로 종결.
+      summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+      emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 모바일 판정 불가(삭제 보류)`);
+      await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
       return;
     }
     // res.kind === 'ok' → 신원 교체로 복구됨 → 아래 갱신 로직으로 진행
