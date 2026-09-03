@@ -47,6 +47,8 @@ const DEFAULTS = {
   pacingProfile: 'normal',
   // 1.9.11: 월 작업/큐 작업 사이 휴식(분) — IP 요청량을 시간으로 분산해 위험제어 문턱을 낮춤. 0=휴식 없음.
   interRestMin: 3,
+  // 1.9.13: 게스트 세션 생성 상한(시간당). 짧은 시간에 새 세션을 너무 만들면 상위 위험제어(300011).
+  sessionCapPerHour: 6,
   runMode: 'full', // 실행 스코프: 'full'(전체) | 'incompleteRecheck'(미완+삭제재검) | 'incomplete'(미완성만) | 'deletedRecheck'(삭제 전수 재검)
   loginSites: [], // 관리 대상 사이트(키명은 저장 파일 호환 위해 유지). 비어 있으면 수집할 대상이 없음.
 };

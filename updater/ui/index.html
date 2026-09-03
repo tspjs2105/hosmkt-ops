@@ -314,6 +314,8 @@
               </select>
               <label class="lbl" for="interRestMin" style="margin-left:8px" title="월 작업/큐 작업 사이에 쉬는 시간(분). 요청량을 시간으로 분산해 차단(위험제어) 문턱을 낮춥니다. 0 = 휴식 없음.">작업 간 휴식(분)</label>
               <input id="interRestMin" type="number" min="0" max="120" step="1" style="flex:0 0 64px; min-width:64px" title="월 작업/큐 작업 사이에 쉬는 시간(분). 0 = 휴식 없음." />
+              <label class="lbl" for="sessionCapPerHour" style="margin-left:8px" title="샤오홍슈 게스트 세션(빈 쿠키) 생성 상한 — 시간당 횟수. 25건마다 세션을 갈아타는데, 짧은 시간에 너무 많이 만들면 상위 위험제어(300011)에 걸립니다. 상한에 닿으면 대기 후 교체.">세션 상한(시간당)</label>
+              <input id="sessionCapPerHour" type="number" min="1" max="30" step="1" style="flex:0 0 64px; min-width:64px" title="시간당 새 세션 생성 상한(기본 6)." />
             </div>
             <div class="row">
               <label class="lbl" for="masterSel">마스터 시트</label>
@@ -504,6 +506,7 @@
         $('runMode').value = cfg.runMode || 'full';
         $('pacingProfile').value = cfg.pacingProfile || 'normal';
         $('interRestMin').value = cfg.interRestMin != null ? cfg.interRestMin : 3;
+        $('sessionCapPerHour').value = cfg.sessionCapPerHour != null ? cfg.sessionCapPerHour : 6;
         renderMasters(cfg);
         savedTab = cfg.masterTab || '';
         lastCfg = cfg;
@@ -563,6 +566,11 @@
         const v = Math.max(0, Math.min(120, parseInt(e.target.value, 10) || 0));
         e.target.value = v;
         window.api.saveConfig({ interRestMin: v });
+      });
+      $('sessionCapPerHour').addEventListener('change', (e) => {
+        const v = Math.max(1, Math.min(30, parseInt(e.target.value, 10) || 6));
+        e.target.value = v;
+        window.api.saveConfig({ sessionCapPerHour: v });
       });
       $('runMode').addEventListener('change', (e) =>
         window.api.saveConfig({ runMode: e.target.value })

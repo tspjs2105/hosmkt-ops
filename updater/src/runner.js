@@ -13,24 +13,69 @@ const C = require('./collector');
 // 낮은 25건마다 회전하면 어떤 세션도 한도에 닿지 않아 무한히 이어갈 수 있다(워밍업 1건 여유 포함).
 const XHS_ROTATE_EVERY = 25;
 
-// 반응형 신원 교체: 튕김(dead/login)은 세션 한도 도달이 대부분 → 새 신원으로 같은 링크를 재수집.
-const STICKY_FAIL_LIMIT = 4; // 새 세션으로도 이만큼 연속 실패하면 클러스터 → 신원 교체 재판단
+// 1.9.13: 차단은 세 층이다(9/2~3 실측 133건 + 1.9.12 실행 로그).
+//  (A) 세션 한도(~33건) → /login. 쿠키 리셋으로 즉시 해제 → 25건 주기 예방 교체가 정답.
+//  (B) 게시물 단위 문제(삭제·계정정지·로그인벽) → 세션과 무관. 세션 교체로 대응하면 안 됨.
+//  (C) 짧은 시간에 새 세션을 너무 많이 만들면 오는 상위 위험제어 → website-login/error 300011.
+//      쿠키 리셋으로 안 풀림. 1.9.12는 (B)를 (A)로 오판해 튕길 때마다 세션을 갈다 (C)를 불렀다.
+// 따라서 교체는 25건 주기(+세션 한도 확정 시 1회)로만 하고, 시간당 세션 생성 상한을 둔다.
+const SESSION_CAP_PER_HOUR_DEFAULT = 6;
 
-// 1.9.12: 새 세션(빈 쿠키)의 카나리마저 이만큼 연속 막히면 세션 한도 문제가 아니라
-// 플랫폼/IP 차단으로 보고 종료. (쿠키 리셋으로 즉시 풀리는 세션 한도와 구분하는 유일 기준)
-const FRESH_BLOCK_LIMIT = 3;
+// 같은 세션에서 카나리를 다시 확인하는 최소 간격(요청 수). 직전 카나리 정상 뒤 이만큼 안에는
+// /login 튕김을 게시물 로그인벽으로 본다(세션 한도는 25건 주기 교체로 사실상 안 옴). 단 연속 login
+// 3건이면 강제 재확인.
+const CANARY_REUSE_REQS = 10;
+const LOGIN_STREAK_FORCE_CANARY = 3;
 
-// 1.9.12: 현재 게스트 세션의 xhs 요청 1건 계수 — 게시물·작성자 프로필 모두 서버 요청이라 한도에
-// 똑같이 잡히므로 한 카운터로 센다. XHS_ROTATE_EVERY 도달 시 새 세션으로 교체하고 카운터를 0으로.
-// (모듈로가 아닌 리셋 방식 — 반응형 교체(rotateXhs)가 끼어들어도 주기가 어긋나지 않게.)
-async function bumpXhsRequest(wins, summary, emit) {
-  summary.xhsVisits = (summary.xhsVisits || 0) + 1;
-  summary.sessionReqs = (summary.sessionReqs || 0) + 1;
+// 판정 불가(unknown: 타임아웃·데이터 없음)가 연속 이만큼이면 네트워크/렌더러 문제로 보고 중단
+// (100행에 헛 '차단' 스탬프를 찍지 않기 위해).
+const UNKNOWN_STREAK_STOP = 8;
+
+// 1.9.12: 현재 게스트 세션의 xhs 요청 1건 계수 — 게시물·작성자 프로필·카나리·재시도 모두 서버 요청이라
+// 한도에 똑같이 잡히므로 한 카운터로 센다. XHS_ROTATE_EVERY 도달 시 새 세션으로 교체(상한 적용).
+async function bumpXhsRequest(wins, summary, emit, control, n = 1) {
+  summary.xhsVisits = (summary.xhsVisits || 0) + n;
+  summary.sessionReqs = (summary.sessionReqs || 0) + n;
   if (summary.sessionReqs >= XHS_ROTATE_EVERY) {
-    await wins.rotateXhs(); // 내부에서 sessionReqs=1(워밍업분)로 리셋
-    summary.rotations = (summary.rotations || 0) + 1;
-    emit(`    게스트 세션 교체(빈 쿠키, ${XHS_ROTATE_EVERY}건 주기 · 누적 ${summary.rotations}회)`);
+    await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기`);
   }
+}
+
+// 1.9.13: 세션 교체 + 시간당 상한. 상한에 걸리면 가장 오래된 교체가 1시간을 넘길 때까지 대기(정지 유효).
+async function rotateWithCap(wins, summary, emit, control, why) {
+  const cap = Number(summary.sessionCapPerHour) > 0 ? Number(summary.sessionCapPerHour) : SESSION_CAP_PER_HOUR_DEFAULT;
+  const now = Date.now();
+  summary.rotationTimes = (summary.rotationTimes || []).filter((t) => now - t < 3600000);
+  if (summary.rotationTimes.length >= cap) {
+    const waitMs = Math.max(1000, summary.rotationTimes[0] + 3600000 - now);
+    emit(`    ⏸ 세션 생성 상한(시간당 ${cap}회) 도달 — ${Math.ceil(waitMs / 60000)}분 대기 후 교체(정지 버튼 유효)`);
+    await gatedSleep(waitMs, control);
+    summary.rotationTimes = summary.rotationTimes.filter((t) => Date.now() - t < 3600000);
+  }
+  await wins.rotateXhs(); // 내부에서 sessionReqs=1(워밍업분)·세션 카나리 캐시 리셋
+  summary.rotationTimes.push(Date.now());
+  summary.rotations = (summary.rotations || 0) + 1;
+  emit(`    게스트 세션 교체(빈 쿠키, ${why} · 누적 ${summary.rotations}회)`);
+}
+
+// 1.9.13: 같은 세션에서 카나리 확인(교체 없이). 결과 캐시: 정상이면 sessionCanaryOkAt=sessionReqs.
+async function checkCanary(wins, summary, emit, control) {
+  const r = await C.canaryCheck(wins.ensureXhs());
+  // 캐시는 계수 전에 기록 — 계수 중 25건 주기 교체가 일어나면 rotateXhs가 캐시를 null로 지운다(새 세션 미확인).
+  if (r.status === 'ok') summary.sessionCanaryOkAt = (summary.sessionReqs || 0) + (r.requests || 0);
+  await bumpXhsRequest(wins, summary, emit, control, r.requests || 0);
+  if (r.status === 'none') emit('    ⚠ 살아있는 카나리가 없음(전부 삭제) — collector.js CANARY_URLS 교체 필요');
+  return r;
+}
+function canaryRecentlyOk(summary) {
+  return summary.sessionCanaryOkAt != null && (summary.sessionReqs - summary.sessionCanaryOkAt) < CANARY_REUSE_REQS;
+}
+
+// 상위 위험제어(300011 등) 확정 → 세션 교체 금지, 즉시 종료.
+function riskErr() {
+  const e = new Error('샤오홍슈 상위 위험제어(300011) — 세션 교체로 풀리지 않음. 작업 중단.');
+  e.code = 'XHS_RISK';
+  return e;
 }
 
 // 타겟 재시도(retryList/수동)용 최종 스윕 라운드. 각 라운드 시작 시 새 세션을 확보해 재수집.
@@ -51,7 +96,7 @@ function blockedErr() {
 
 // 병원/행 단위 catch에서 삼키면 안 되는 치명 오류(정지/스티키 차단).
 function isFatal(err) {
-  return !!(err && (err.code === 'STOPPED' || err.code === 'XHS_BLOCKED'));
+  return !!(err && (err.code === 'STOPPED' || err.code === 'XHS_BLOCKED' || err.code === 'XHS_RISK'));
 }
 
 // 정지 요청 확인. control = { stopped }.
@@ -101,6 +146,16 @@ async function stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, tod
   await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `차단 ${S.nowStamp()}`);
 }
 
+// 1.9.13: 수집상태 '로그인필요 YYYY-MM-DD HH:mm' — 게시물 단위 로그인벽(세션 정상). 수치 유지.
+async function stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode }) {
+  if (cols.collectedAt === -1) return;
+  if (mode !== 'full') {
+    const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
+    if (existing.startsWith('로그인필요') && existing.includes(today)) return;
+  }
+  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `로그인필요 ${S.nowStamp()}`);
+}
+
 // 삭제 확정 처리: 삭제날짜 열이 있고 비었으면 오늘 날짜 기입(수치는 유지). 공용.
 async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid }) {
   summary.deadRows++;
@@ -135,8 +190,12 @@ async function run({ config, log, resume = false, journal = null, control = null
     errors: [],
     retryRows: [], // 게스트 튕김으로 확인불가 처리된 xhs 행 — 시간차 재시도 대상
     unresolved: 0, // 모든 재시도(시트 라이트 + 최종 스윕) 후에도 남은 미해결 튕김 행 수
-    freshFailStreak: 0, // 새 세션(신원 교체)으로도 연속 튕긴 횟수 — 임계 도달 시 클러스터 판정
-    clusterRotations: 0, // 1.9.12: 클러스터에서 새 세션 교체 후에도 카나리 막힌 연속 횟수 — FRESH_BLOCK_LIMIT 도달 시 실제 차단
+    loginStreak: 0, // 1.9.13: 연속 /login 튕김 수 — LOGIN_STREAK_FORCE_CANARY 도달 시 카나리 강제 재확인
+    unknownStreak: 0, // 1.9.13: 연속 판정불가 수 — UNKNOWN_STREAK_STOP 도달 시 네트워크/렌더러 문제로 중단
+    loginWalls: 0, // 1.9.13: 게시물 로그인벽으로 판정한 행 수
+    riskControl: false, // 1.9.13: 상위 위험제어(300011)로 중단됐는지
+    sessionCapPerHour: Number(config.sessionCapPerHour) > 0 ? Number(config.sessionCapPerHour) : SESSION_CAP_PER_HOUR_DEFAULT,
+    rotationTimes: [], // 세션 교체 시각(최근 1시간)
     runMode, // 'full' | 'incompleteRecheck' | 'incomplete' | 'deletedRecheck' — 실행 스코프
     undeleted: 0, // 재검증에서 오삭제로 밝혀져 삭제날짜를 지운 행 수
     stopped: false,
@@ -221,7 +280,8 @@ async function run({ config, log, resume = false, journal = null, control = null
   const managed = { xhs: managedXhs, douyin: managedDouyin };
   // 수집 창 홀더. 관리 중인 사이트만 창을 생성하고 runner가 소유한다(finally에서 정리).
   // 실행 중 사용자가 창을 닫아도 ensure*()가 새 창을 만들어 수집을 이어간다.
-  // 현재 게스트 신원. 신원 교체(rotateXhs) 때 인메모리 파티션과 UA를 함께 바꿔 지문 일관성을 유지한다.
+  // 현재 게스트 신원. 1.9.13: UA는 실행당 1회만 고르고 교체 때는 유지한다 — 사용자 실측(같은 크롬,
+  // 같은 UA, 쿠키만 삭제)이 무한 진행의 조건이었고, 같은 IP에서 UA까지 계속 바뀌는 건 지문 변동 신호.
   const initialXhsUa = C.pickChromeUa();
   const initialXhsPartition = C.nextXhsPartition();
   const wins = {
@@ -229,6 +289,7 @@ async function run({ config, log, resume = false, journal = null, control = null
     xhsPartition: initialXhsPartition,
     xhs: managedXhs ? C.makeCollectorWindow({ show: config.showBrowser, partition: initialXhsPartition, ua: initialXhsUa }) : null,
     douyin: null, // 지연 생성(ensureDouyin) — 도우인 링크 없는 병원/탭에선 아예 안 만든다.
+    douyinPartition: C.nextDouyinPartition(), // 1.9.13: 실행당 1개 게스트 세션(재생성은 창만, 세션 유지)
     ensureXhs() {
       if (!managedXhs) return null;
       if (!this.xhs || this.xhs.isDestroyed()) {
@@ -240,7 +301,8 @@ async function run({ config, log, resume = false, journal = null, control = null
     ensureDouyin() {
       if (!managedDouyin) return null;
       if (!this.douyin || this.douyin.isDestroyed()) {
-        this.douyin = C.makeCollectorWindow({ show: config.showBrowser, partition: C.DOUYIN_PARTITION });
+        // 1.9.13: 게스트 인메모리 파티션(persist:douyin의 캡차/상태 잔존 회피)
+        this.douyin = C.makeCollectorWindow({ show: config.showBrowser, partition: this.douyinPartition });
       }
       return this.douyin;
     },
@@ -259,6 +321,10 @@ async function run({ config, log, resume = false, journal = null, control = null
       if (!this.mobile || this.mobile.isDestroyed()) this.mobile = C.makeMobileWindow();
       return this.mobile;
     },
+    closeMobile() {
+      if (this.mobile && !this.mobile.isDestroyed()) { try { this.mobile.destroy(); } catch (_) { /* 무시 */ } }
+      this.mobile = null;
+    },
     // 게스트 신원 교체: 새 인메모리 파티션+UA로 새 창을 먼저 만들고 warmup한 뒤 옛 창을 destroy.
     // (create-후-destroy 필수 — destroy-먼저면 GPU 비활성 환경에서 새 창 GL 컨텍스트가 깨져 warmup 무한 정지)
     // 스토리지 초기화 API는 직후 warmup을 멈추므로 쓰지 않는다 — 매번 새 인메모리 파티션(창 파괴 시 세션 폐기).
@@ -266,13 +332,15 @@ async function run({ config, log, resume = false, journal = null, control = null
       if (!managedXhs) return;
       const oldWin = this.xhs;
       this.xhsPartition = C.nextXhsPartition();
-      this.xhsUa = C.pickChromeUa();
+      // UA 유지(1.9.13) — this.xhsUa 그대로
       const nw = C.makeCollectorWindow({ show: config.showBrowser, partition: this.xhsPartition, ua: this.xhsUa });
       try { await C.warmupXhs(nw); } catch (_) { /* 워밍업 실패는 수집에 영향 없음 */ }
       this.xhs = nw;
       if (oldWin && !oldWin.isDestroyed()) { try { oldWin.destroy(); } catch (_) {} }
       // 1.9.12: 새 세션은 요청 한도 카운터도 0부터 — 워밍업(/explore) 1건은 미리 계수해 둔다.
       summary.sessionReqs = 1;
+      summary.sessionCanaryOkAt = null; // 1.9.13: 새 세션은 카나리 미확인 상태
+      summary.loginStreak = 0;
     },
     // 도우인 수집창 재생성: 영상 페이지가 무거워 렌더러 힙이 크게 쌓인다. xhs와 동일하게
     // 창 destroy → 새 창.
@@ -284,7 +352,12 @@ async function run({ config, log, resume = false, journal = null, control = null
       } catch (_) {
         /* destroy 실패는 무시 */
       }
-      this.douyin = C.makeCollectorWindow({ show: config.showBrowser, partition: C.DOUYIN_PARTITION });
+      this.douyin = C.makeCollectorWindow({ show: config.showBrowser, partition: this.douyinPartition });
+    },
+    // 1.9.13: 도우인 세션 자체를 새로 — 프리플라이트 퍼즐 재확인용
+    freshDouyinSession() {
+      this.closeDouyin();
+      this.douyinPartition = C.nextDouyinPartition();
     },
   };
   const today = S.todayIso();
@@ -335,12 +408,20 @@ async function run({ config, log, resume = false, journal = null, control = null
       const dwin = wins.ensureDouyin();
       try { await C.collectDouyinPost(dwin, lastDouyinUrl); } catch (_) { /* 로드 실패는 통과 */ }
       if (await C.douyinPuzzlePresent(dwin)) {
-        const solved = await waitDouyinPuzzle(dwin, { emit, notify, control, timeoutMs: 600000 });
-        if (!solved) {
-          summary.douyinBlocked = true;
-          emit('도우인 퍼즐 미해결(10분 초과) — 도우인 차단 처리(샤오홍슈는 계속).');
+        // 1.9.13: 퍼즐은 세션에 붙는 경우가 많다 — 사용자 대기 전에 새 게스트 세션으로 1회 재확인.
+        wins.freshDouyinSession();
+        const dwin2 = wins.ensureDouyin();
+        try { await C.collectDouyinPost(dwin2, lastDouyinUrl); } catch (_) { /* 통과 */ }
+        if (await C.douyinPuzzlePresent(dwin2)) {
+          const solved = await waitDouyinPuzzle(dwin2, { emit, notify, control, timeoutMs: 600000 });
+          if (!solved) {
+            summary.douyinBlocked = true;
+            emit('도우인 퍼즐 미해결(10분 초과) — 도우인 차단 처리(샤오홍슈는 계속).');
+          } else {
+            emit('도우인 퍼즐 해결됨 — 수집 계속.');
+          }
         } else {
-          emit('도우인 퍼즐 해결됨 — 수집 계속.');
+          emit('도우인 퍼즐 — 새 게스트 세션에서는 없음, 수집 계속.');
         }
       }
       wins.closeDouyin();
@@ -421,9 +502,10 @@ async function run({ config, log, resume = false, journal = null, control = null
     // (자동 최종 스윕 없음 — 규칙 C: 튕김은 행 단위로 즉시 판정. 재시도 큐 미사용)
     }
   } catch (err) {
-    if (err && err.code === 'XHS_BLOCKED') {
-      // 스티키 차단 — 재시도도 튕길 것이므로 생략하고 부분 결과 반환.
+    if (err && (err.code === 'XHS_BLOCKED' || err.code === 'XHS_RISK')) {
+      // 스티키 차단/상위 위험제어 — 재시도도 튕길 것이므로 생략하고 부분 결과 반환.
       summary.blocked = true;
+      if (err.code === 'XHS_RISK') summary.riskControl = true;
     } else if (err && err.code === 'STOPPED') {
       // 정지: finished 저장 안 함(저널 미완료 유지 → 이어하기 연동)
       stopped = true;
@@ -622,7 +704,7 @@ async function finalSweep(ctx) {
     ctx.summary.retryRows = []; // 스냅샷 후 비움 — 재튕김분만 다음 라운드로 흘러간다.
     if (round > 0) await gatedSleep(5000, ctx.control); // 라운드 간 짧은 대기(정지 반응성 유지)
     ctx.emit(`최종 스윕 라운드 ${round + 1}: ${batch.length}행 — 새 세션으로 재시도`);
-    await ctx.wins.rotateXhs(); // 새 게스트 신원 확보
+    await rotateWithCap(ctx.wins, ctx.summary, ctx.emit, ctx.control, '최종 스윕'); // 1.9.13: 상한 적용
     await retryRowsOnce(batch, ctx);
   }
 }
@@ -675,8 +757,8 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     // 차단 스탬프('차단 ...')는 오늘로 시작하지 않으므로 재시도 대상으로 남는다(미완/차단만 재처리).
     // incomplete 모드는 clear를 안 하므로 grid의 수집상태 값이 유효하다.
     const stamp = cols.collectedAt !== -1 ? String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim() : '';
-    if (stamp.startsWith(today)) {
-      summary.skipped++;
+    if (stamp.startsWith(today) || (stamp.startsWith('로그인필요') && stamp.includes(today))) {
+      summary.skipped++; // 1.9.13: 오늘 '로그인필요' 판정 행도 이미 판단됨 → 재방문 낭비 방지
       return;
     }
   }
@@ -726,13 +808,19 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   } else {
     // 예방적 게스트 신원 교체: 세션당 xhs 요청 수(게시물+프로필, 404 포함)를 세어 한도 전에
     // 새 세션(빈 쿠키)으로 갈아탄다. 렌더러 힙 누수도 함께 끊는다(rotateXhs가 새 창 생성+워밍업 후 옛 창 destroy).
-    await bumpXhsRequest(wins, summary, emit);
+    await bumpXhsRequest(wins, summary, emit, control);
   }
 
   // 1.9.5: 도우인 리다이렉트 = 요청한 게시물이 아닌 페이지(추천 피드 등)로 이동됨.
   // 삭제된 게시물의 새 동작(실측: /note/<id> → /jingxuan?modal_id=<남의 영상>)으로, 이전에는
   // 이 상태에서 남의 영상 수치가 기입되는 허위 데이터 사고가 났다. 수치는 절대 기록하지 않고,
   // 도우인 삭제판정 불신 정책에 따라 삭제날짜도 찍지 않는다(로그로만 의심 표시). 차단 아님.
+  if (isDy && result.kind === 'redirected') {
+    // 1.9.13: 실측 — 세션 첫 접속은 정상 게시물도 /jingxuan?modal_id=(남의 영상)으로 1회 튕긴다. 1회 재시도.
+    emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 리다이렉트 — 1회 재시도`);
+    await C.humanSleep();
+    result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
+  }
   if (isDy && result.kind === 'redirected') {
     summary.dyRedirects = (summary.dyRedirects || 0) + 1;
     emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인이 다른 페이지로 이동(게시물 소실 추정) — 수치 기록 안 함`);
@@ -763,89 +851,152 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // 도우인 수집 성공 — 다음 실행 프리플라이트용 마지막 성공 URL 기록.
   if (isDy) summary.lastDouyinUrl = url;
 
-  // 샤오홍슈에서 ok가 아닌 결과(dead·로그인/website-login 튕김·captcha·데이터없음)는 전부
-  // 세션 스로틀일 수 있으므로 반응형 처리 대상. 문자열 매칭은 취약(website-login/error가 '로그인'
-  // 문자열 없이 새던 버그) → kind !== 'ok'로 포괄한다. 삭제는 모바일이, 스로틀은 신원 교체가,
-  // 진짜 no-data는 재시도 예산 소진 후 확인불가로 자연 정리된다.
-  const xhsBounce = !C.isDouyin(url) && result.kind !== 'ok';
+  // 1.9.13 판정 트리 — 샤오홍슈 비-ok 결과를 3층으로 분리. 세션 교체는 여기서 최대 1회(세션 한도 확정 시).
+  //   dead      → 삭제(계정정지 포함). 재시도·교체 없음.
+  //   exception → 같은 세션 카나리: 정상=이 게시물만 소실(삭제) / 카나리도 exception=상위 위험제어 → 즉시 종료
+  //   login     → 같은 세션 카나리(최근 정상이면 생략): 정상=게시물 로그인벽('로그인필요') /
+  //               카나리도 login=세션 한도 → 교체 1회 → 카나리 재확인 → 정상이면 재수집, 또 login이면 종료
+  //   unknown   → 같은 세션 재시도 1회 → 모바일 삭제확정(별도 세션) → 확인불가 스탬프
   let res = result;
-  if (xhsBounce) {
-    // 규칙 C(사용자 지정): 튕기면 신원 교체(세션+UA) 1회 재시도 → 그래도 튕기면 삭제로 판정.
-    // 자동 재시도 큐/쿨다운은 쓰지 않는다(1회만). 오삭제 방지 안전장치 2가지만 둔다.
-    await wins.rotateXhs();
-    emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 튕김 — 신원 교체(세션+UA) 후 재시도`);
-    res = await C.collectPost(wins.ensureXhs(), url).catch(() => ({ kind: 'unknown', detail: '재시도 실패' }));
-    summary.sessionReqs = (summary.sessionReqs || 0) + 1; // 1.9.12: 재시도 요청 계수
-    if (res.kind !== 'ok') {
-      // 게시물 아닌 링크는 위에서 이미 걸러졌으므로 여기 도달하는 건 게시물뿐.
-      // 카나리(확실히 살아있는 글)도 막히면 그 순간 세션/IP throttle → 무더기 오삭제 방지 위해
-      // 삭제 보류. 쿨다운으로 IP 압력을 식힌 뒤 재확인, 회복되면 계속 / 반복 실패면 실제 차단 종료.
-      summary.sessionReqs = (summary.sessionReqs || 0) + C.CANARY_URLS.length; // 1.9.12: 카나리 요청 계수(최대치)
-      if (!(await C.canaryAlive(wins.ensureXhs()))) {
-        summary.freshFailStreak = (summary.freshFailStreak || 0) + 1;
-        summary.retryRows.push({ spreadsheetId, tab, r, hospName }); // 확인불가 기록(unresolved 저장용)
-        emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)`);
-        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
-        if (summary.freshFailStreak >= STICKY_FAIL_LIMIT) {
-          // 1.9.12: 차단은 세션(쿠키) 누적 요청 수(~33건/세션) 기준이며 시간·간격·대기로는
-          // 풀리지 않고 새 쿠키 컨텍스트(신원 교체)로만 즉시 리셋된다(통제 실험 확증). 따라서
-          // 휴식·쿨다운·페이싱 감속을 쓰지 않고 신원을 교체해 카나리를 재확인한다. 새 세션의
-          // 카나리가 열리면 = 직전 세션이 한도에 닿은 것 → 리셋하고 계속. 새 세션의 카나리마저
-          // 연속 FRESH_BLOCK_LIMIT회 막히면 = 세션 문제 아님(플랫폼/IP) → 그때만 종료.
-          summary.clusterRotations = (summary.clusterRotations || 0) + 1;
-          emit(`    ↻↻ 튕김 클러스터(연속 ${STICKY_FAIL_LIMIT}) — 새 세션(빈 쿠키)으로 교체 후 카나리 재확인(${summary.clusterRotations})`);
-          await wins.rotateXhs();
-          summary.freshFailStreak = 0;
-          summary.sessionReqs = (summary.sessionReqs || 0) + C.CANARY_URLS.length;
-          if (await C.canaryAlive(wins.ensureXhs())) {
-            emit('    → 새 세션 카나리 정상 — 직전 세션 한도 도달분 리셋, 계속 진행.');
-            summary.clusterRotations = 0;
-          } else if (summary.clusterRotations >= FRESH_BLOCK_LIMIT) {
-            emit(`    ⛔ 새 세션 ${FRESH_BLOCK_LIMIT}회 연속 카나리 막힘 — 세션 한도 문제 아님(플랫폼/IP 차단 의심). 작업 종료(잠잠할 때 재실행).`);
-            summary.blocked = true;
-            throw blockedErr();
-          } else {
-            emit('    → 새 세션도 카나리 막힘 — 한 번 더 교체 후 재판단.');
-          }
-        }
-        return;
-      }
-      // 카나리 정상 + 게시물인데 세션+UA 교체해도 접속 불가.
-      // 1.8.1: 데스크톱 게스트 튕김만으로는 삭제·만료 xsec_token·로그인월을 구분할 수 없어
-      // 살아있는 글이 오삭제되던 문제 수정 — 모바일 웹(/404 명시)으로 최종 확정한다.
-      // 'deleted'일 때만 삭제 기입, 'alive'는 삭제날짜 복구, 'unknown'은 보류(확인불가).
-      summary.freshFailStreak = 0;
-      summary.clusterRotations = 0;
-      const verdict = await C.confirmDeletedMobile(wins.ensureMobile(), url);
-      if (verdict === 'deleted') {
-        emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) — 게스트 접속 불가 + 모바일 /404 확인 → 삭제`);
+  if (!isDy && res.kind !== 'ok') {
+    const tag = `[${hospName}] ${tab}!${rowNum} (${pid})`;
+
+    if (res.kind === 'dead') {
+      summary.loginStreak = 0; summary.unknownStreak = 0;
+      emit(`    [삭제판정] ${tag} — 명시 404(${res.detail || ''}) → 삭제`);
+      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+      return;
+    }
+
+    if (res.kind === 'exception') {
+      summary.loginStreak = 0; summary.unknownStreak = 0;
+      const c = await checkCanary(wins, summary, emit, control);
+      if (c.status === 'ok') {
+        emit(`    [삭제판정] ${tag} — website-login/error ${res.code || ''}인데 카나리 정상 → 게시물 소실(계정정지) → 삭제`);
         await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
         return;
       }
-      if (verdict === 'alive') {
-        // 모바일에서는 정상 표출 = 살아있는 글(게스트 접근만 막힌 상태: 만료 토큰/로그인월).
-        // 잘못 찍힌 삭제날짜가 있으면 지워서 복구하고, 수치는 읽을 수 없으므로 유지.
-        const hadDeleted = cols.deleted !== -1 && String((row[cols.deleted] && row[cols.deleted].value) || '').trim();
-        if (hadDeleted) {
-          await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, '');
-          summary.undeleted = (summary.undeleted || 0) + 1;
-          emit(`    [삭제복구] [${hospName}] ${tab}!${rowNum} (${pid}) 모바일 확인 살아있음 → 삭제날짜 지움(수치 유지)`);
-        } else {
-          emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 살아있음(모바일 확인) — 게스트 접근만 막힘, 수치 유지`);
-        }
-        summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+      if (c.status === 'exception') {
+        emit(`    ⛔ 상위 위험제어 — 카나리도 website-login/error ${c.code || ''}. 세션 교체로 풀리지 않음 → 작업 중단(수 시간 뒤 재실행). ${S.nowStamp()}`);
+        summary.blocked = true; summary.riskControl = true;
         await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
-        return;
+        throw riskErr();
       }
-      // verdict === 'unknown' — 모바일도 판정 불가(모바일 스로틀 등) → 삭제 보류, 확인불가로 종결.
+      // login/none/unknown: 판정 보류 — 수치 유지, 확인불가
       summary.retryRows.push({ spreadsheetId, tab, r, hospName });
-      emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 모바일 판정 불가(삭제 보류)`);
+      emit(`    [확인불가] ${tag} 수치 유지 — website-login/error ${res.code || ''} + 카나리 ${c.status}`);
       await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
       return;
     }
-    // res.kind === 'ok' → 신원 교체로 복구됨 → 아래 갱신 로직으로 진행
+
+    if (res.kind === 'login') {
+      summary.unknownStreak = 0;
+      summary.loginStreak = (summary.loginStreak || 0) + 1;
+      let c = null;
+      if (canaryRecentlyOk(summary) && summary.loginStreak < LOGIN_STREAK_FORCE_CANARY) {
+        c = { status: 'ok', cached: true };
+      } else {
+        c = await checkCanary(wins, summary, emit, control);
+      }
+      if (c.status === 'ok') {
+        summary.loginWalls = (summary.loginWalls || 0) + 1;
+        emit(`    [로그인필요] ${tag} — 게시물 로그인벽(세션 정상${c.cached ? ', 카나리 캐시' : ''}), 수치 유지`);
+        await stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        return;
+      }
+      if (c.status === 'exception') {
+        emit(`    ⛔ 상위 위험제어 — 카나리 website-login/error ${c.code || ''} → 작업 중단. ${S.nowStamp()}`);
+        summary.blocked = true; summary.riskControl = true;
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        throw riskErr();
+      }
+      if (c.status === 'login') {
+        // 세션 한도(A층) — 쿠키 리셋 1회
+        emit(`    ↻ 세션 한도 — 카나리도 /login. 새 세션(빈 쿠키)으로 교체 후 재확인`);
+        await rotateWithCap(wins, summary, emit, control, '세션 한도');
+        const c2 = await checkCanary(wins, summary, emit, control);
+        if (c2.status === 'ok') {
+          summary.loginStreak = 0;
+          res = await C.collectPost(wins.ensureXhs(), url).catch(() => ({ kind: 'unknown', detail: '재시도 실패' }));
+          await bumpXhsRequest(wins, summary, emit, control);
+          if (res.kind !== 'ok') {
+            if (res.kind === 'dead') {
+              emit(`    [삭제판정] ${tag} — 새 세션에서 명시 404 → 삭제`);
+              await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+              return;
+            }
+            summary.loginWalls = (summary.loginWalls || 0) + 1;
+            emit(`    [로그인필요] ${tag} — 새 세션도 ${res.kind}, 세션은 정상 → 게시물 로그인벽`);
+            await stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+            return;
+          }
+          // ok → 아래 갱신 로직으로
+        } else if (c2.status === 'login' || c2.status === 'exception') {
+          emit(`    ⛔ 새 세션 카나리도 ${c2.status}${c2.code ? ' ' + c2.code : ''} — 세션 한도 아님(상위 차단) → 작업 중단. ${S.nowStamp()}`);
+          summary.blocked = true;
+          if (c2.status === 'exception') summary.riskControl = true;
+          await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+          throw c2.status === 'exception' ? riskErr() : blockedErr();
+        } else {
+          // none/unknown — 카나리로 판정 불가. 중단하지 않고 확인불가로 종결.
+          summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+          emit(`    [확인불가] ${tag} 수치 유지 — 새 세션 카나리 ${c2.status}(판정 불가)`);
+          await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+          return;
+        }
+      } else {
+        // none/unknown — 판정 보류
+        summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+        emit(`    [확인불가] ${tag} 수치 유지 — /login + 카나리 ${c.status}(판정 불가)`);
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        return;
+      }
+    }
+
+    if (res.kind === 'unknown') {
+      summary.loginStreak = 0;
+      // 같은 세션 재시도 1회(교체 없음)
+      emit(`    ↻ ${tag} 판정 불가(${res.detail || ''}) — 같은 세션에서 1회 재시도`);
+      res = await C.collectPost(wins.ensureXhs(), url).catch(() => ({ kind: 'unknown', detail: '재시도 실패' }));
+      await bumpXhsRequest(wins, summary, emit, control);
+      if (res.kind === 'dead') {
+        emit(`    [삭제판정] ${tag} — 재시도에서 명시 404 → 삭제`);
+        await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+        return;
+      }
+      if (res.kind === 'login' || res.kind === 'exception') {
+        // 재시도에서 분류가 잡혔지만 여기서 트리를 다시 돌리진 않는다(1회 원칙) — 확인불가로 종결, 다음 실행에 재판정.
+        summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+        emit(`    [확인불가] ${tag} 수치 유지 — 재시도 ${res.kind}(다음 실행에서 재판정)`);
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        return;
+      }
+      if (res.kind === 'unknown') {
+        summary.unknownStreak = (summary.unknownStreak || 0) + 1;
+        if (summary.unknownStreak >= UNKNOWN_STREAK_STOP) {
+          emit(`    ⛔ 판정 불가 연속 ${UNKNOWN_STREAK_STOP}건 — 네트워크/렌더러 문제 의심 → 작업 중단(헛 스탬프 방지)`);
+          summary.blocked = true;
+          throw blockedErr();
+        }
+        // 1.8.1 안전장치: 모바일 웹(별도 세션)으로 삭제 여부만 최종 확인.
+        // 1.9.13: 모바일 세션도 같은 한도(~33)를 받으므로 25회마다 창을 새로 만든다.
+        summary.mobileProbes = (summary.mobileProbes || 0) + 1;
+        if (summary.mobileProbes > 25) { wins.closeMobile(); summary.mobileProbes = 1; }
+        const verdict = await C.confirmDeletedMobile(wins.ensureMobile(), url);
+        if (verdict === 'deleted') {
+          emit(`    [삭제판정] ${tag} — 모바일 /404 확인 → 삭제`);
+          await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+          return;
+        }
+        summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+        emit(`    [확인불가] ${tag} 수치 유지 — ${res.detail || '데이터 없음'}${verdict === 'alive' ? ' (모바일 정상 표출)' : ''}`);
+        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        return;
+      }
+      // ok → 아래 갱신 로직으로
+    }
   }
-  summary.freshFailStreak = 0;
+  if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; }
 
   // 여기 도달하는 도우인은 항상 ok(비-ok는 위 도우인 퍼즐/차단 분기에서 이미 반환됨).
   // 샤오홍슈 unknown → 확인불가(자동 재시도 없음, unresolved 기록 + 차단 스탬프).
@@ -973,7 +1124,7 @@ async function updateAuthorCells({ wins, row, rowNum, cols, author, url, control
           // 일시 실패(null)는 캐시하지 않음 — 같은 작성자의 다음 행에서 재시도
           if (prof) authorCache.set(key, prof);
           await C.humanSleep();
-          await bumpXhsRequest(wins, summary, emit); // 1.9.12: 프로필도 세션 요청 한도에 계수
+          await bumpXhsRequest(wins, summary, emit, control); // 1.9.12: 프로필도 세션 요청 한도에 계수
         }
         if (prof) {
           id = prof.redId || null;
@@ -1061,17 +1212,24 @@ if (require.main === module) {
     assert.strictEqual(batch.length, 1, '배치는 이번 라운드 전량 스냅샷');
     assert.strictEqual(sweepQ.length, 0, '스냅샷 후 큐는 비워짐(재튕김만 재적재)');
 
-    // 11) 반응형 신원 교체 종료 조건: 새 세션으로도 STICKY_FAIL_LIMIT 연속 실패 시 차단 판단.
-    const shouldBlock = (streak) => streak >= STICKY_FAIL_LIMIT;
-    assert.ok(!shouldBlock(STICKY_FAIL_LIMIT - 1), '임계값 미만은 계속');
-    assert.ok(shouldBlock(STICKY_FAIL_LIMIT), '임계값 도달 시 차단');
-
-    // 12) xhsBounce 술어: xhs의 ok 아닌 결과 전부 반응형 교체 대상(도우인 제외).
-    const isBounce = (isDouyin, kind) => !isDouyin && kind !== 'ok';
-    assert.ok(isBounce(false, 'dead'), 'xhs dead는 튕김');
-    assert.ok(isBounce(false, 'unknown'), 'xhs unknown(로그인/website-login/데이터없음)은 튕김');
-    assert.ok(!isBounce(false, 'ok'), 'xhs ok는 튕김 아님');
-    assert.ok(!isBounce(true, 'dead'), '도우인은 튕김 처리 안 함');
+    // 11) 1.9.13 3층 분류: 최종 경로/차단 리다이렉트로 dead·exception·login·unknown을 가른다.
+    assert.strictEqual(C.classifyXhsNoinfo({ status: 'noinfo', path: '/404?source=note&errorCode=-510001' }).kind, 'dead', '/404 errorCode → 삭제');
+    assert.strictEqual(C.classifyXhsNoinfo({ status: 'noinfo', path: '/explore?source=404' }).kind, 'dead', 'explore?source=404 → 삭제');
+    const ex = C.classifyXhsNoinfo({ status: 'noinfo', path: '/explore/6a1', blockedNav: 'https://www.xiaohongshu.com/website-login/error?error_code=300011&error_msg=x' });
+    assert.strictEqual(ex.kind, 'exception', 'website-login/error → exception'); assert.strictEqual(ex.code, '300011', 'error_code 파싱');
+    assert.strictEqual(C.classifyXhsNoinfo({ status: 'noinfo', path: '/explore/6a1', blockedNav: 'https://www.xiaohongshu.com/login?redirectPath=%2Fexplore%2F6a1' }).kind, 'login', '/login 리다이렉트 → login');
+    assert.strictEqual(C.classifyXhsNoinfo({ status: 'noinfo', path: '/explore/6a1', blockedNav: null }).kind, 'unknown', '리다이렉트 없음 → unknown');
+    assert.strictEqual(C.classifyXhsNoinfo({ status: 'err' }).kind, 'unknown', '스크립트 오류 → unknown');
+    // 카나리 캐시 술어
+    assert.ok(canaryRecentlyOk({ sessionReqs: 12, sessionCanaryOkAt: 5 }), '카나리 정상 뒤 7건 → 캐시 유효');
+    assert.ok(!canaryRecentlyOk({ sessionReqs: 16, sessionCanaryOkAt: 5 }), '11건 지나면 재확인');
+    assert.ok(!canaryRecentlyOk({ sessionReqs: 3, sessionCanaryOkAt: null }), '미확인 세션은 캐시 없음');
+    // URL 표준화: 형식 무관하게 explore/<id>?xsec_token&xsec_source
+    assert.strictEqual(C.normalizeXhsUrl('https://www.xiaohongshu.com/discovery/item/6a705e09000000003301fd30?source=webshare&xhsshare=pc_web&xsec_token=ABSG=&xsec_source=pc_share'),
+      'https://www.xiaohongshu.com/explore/6a705e09000000003301fd30?xsec_token=ABSG=&xsec_source=pc_share', 'discovery/item → explore 표준형(토큰 원문 유지)');
+    assert.strictEqual(C.xhsNoteId('https://www.xiaohongshu.com/user/profile/66aa6146000000001d021c0c/6a7ad0c8000000002800736f?x=1'), '6a7ad0c8000000002800736f', 'profile/<uid>/<noteId>');
+    assert.ok(C.isXhsPost('https://www.xiaohongshu.com/user/profile/66aa6146000000001d021c0c/6a7ad0c8000000002800736f'), 'profile/<uid>/<noteId>는 게시물');
+    assert.ok(C.normalizeXhsUrl('https://xhslink.com/o/abc').startsWith('https://xhslink.com/'), '단축 링크는 그대로');
 
     // 13) incomplete 모드 스킵 술어: 수집상태가 오늘 날짜로 시작하면 스킵(성공 스탬프),
     //     차단 스탬프('차단 ...')는 오늘로 시작하지 않아 재시도 대상으로 남는다.

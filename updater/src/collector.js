@@ -17,7 +17,7 @@ const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'
 
 // 페이지에서 interactInfo + 작성자(user) 추출하는 스크립트 (브리프의 검증된 스크립트).
 // interactInfo를 찾은 동일 note 객체의 .user에서 author를 뽑는다. user 없으면 author:null.
-const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var info=null,usr=null;if(nd){if(nd[id]&&nd[id].note){info=nd[id].note.interactInfo;usr=nd[id].note.user;}if(!info){for(var k in nd){if(nd[k]&&nd[k].note&&nd[k].note.interactInfo){info=nd[k].note.interactInfo;usr=nd[k].note.user;break;}}}}if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname};return {status:'ok',like:parseInt(info.likedCount||'0')||0,save:parseInt(info.collectedCount||'0')||0,cmt:parseInt(info.commentCount||'0')||0,author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var info=null,usr=null;if(nd){if(nd[id]&&nd[id].note){info=nd[id].note.interactInfo;usr=nd[id].note.user;}if(!info){for(var k in nd){if(nd[k]&&nd[k].note&&nd[k].note.interactInfo){info=nd[k].note.interactInfo;usr=nd[k].note.user;break;}}}}if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search};return {status:'ok',like:parseInt(info.likedCount||'0')||0,save:parseInt(info.collectedCount||'0')||0,cmt:parseInt(info.commentCount||'0')||0,author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
 
 // 샤오홍슈 프로필 페이지 — 小红书号(redId)/팔로워 추출.
 // userPageData / interactions가 Vue ref일 수 있어 _rawValue||value||자기자신 언랩 필수.
@@ -154,26 +154,59 @@ function nextXhsPartition() {
   xhsPartitionSeq += 1;
   return `xhs-guest-${xhsPartitionSeq}`;
 }
+// 1.9.13: 도우인 수집창도 게스트 인메모리 파티션. persist:douyin(관리 사이트·로그인용)에 남은
+// 캡차/상태가 수집을 통째로 막던 문제(프리플라이트 퍼즐 → 전 행 '방문 생략') 회피 — 실측: 새 세션
+// 게스트로 /video/<id> 11/11 정상.
+let douyinPartitionSeq = 0;
+function nextDouyinPartition() {
+  douyinPartitionSeq += 1;
+  return `douyin-guest-${douyinPartitionSeq}`;
+}
 
 // 카나리: 살아있음이 확인된 링크들. 연속 튕김이 위험제어(throttle)인지 죽은 링크
 // 클러스터인지 구분한다. 카나리가 열리면 IP는 정상 → 튕김은 죽은 링크(중단 불필요).
 // 하나가 삭제될 수 있으니 여러 개 두고 하나라도 성공하면 정상으로 본다.
+// 1.9.13: 종전 카나리 2개는 게스트로 안 열리는 상태였음(실측: "카나리도 막힘" 직후 다음 게시물 정상
+// 수집이 하루 20건+). 병원 공식(기업계정) 게시물처럼 오래 남는 글로 교체. 9/3 게스트 열림 확인분.
 const CANARY_URLS = [
-  'https://www.xiaohongshu.com/explore/6a1d2d2b000000001002d000?xsec_token=ABjT11UzSwBpD8ySpvZCXqVI9rKf9Gf5xpQ_3Xq_uR97A=&xsec_source=pc_user',
-  'https://www.xiaohongshu.com/explore/6a06dbcf000000000f03ac00?xsec_token=ABs0XfcvtAvXcaEGhHDF4N2tzphGcRQjDOWS9wEMIScOw=&xsec_source=pc_user',
+  'https://www.xiaohongshu.com/explore/6a912fc90000000010035c73?xsec_token=AB3l52CnNsnDYQ_5_3vvoM4WvQad7F_Tw-FwAD3dUn7UQ=&xsec_source=pc_search',
+  'https://www.xiaohongshu.com/explore/6a70985e0000000002003c00?xsec_token=AB9x-2ups7jg1g33C805a2ZRAZ9qAJJemgQ_9YDUpppMs=&xsec_source=pc_search',
 ];
+// 실행 중 삭제(/404)로 판명된 카나리는 자동 제외(경고 로그). 프로세스 수명 동안 유지.
+const canaryDead = new Set();
 
-// 카나리 접속 성공(=IP 정상, 튕김은 죽은 링크) 시 true, 전부 튕기면(=진짜 throttle) false.
-async function canaryAlive(win) {
+// 1.9.13: 카나리 판정 — 같은 세션에서(교체 없이) 살아있는 기준 게시물을 연다.
+//  반환 { status:'ok'|'exception'|'login'|'none'|'unknown', requests, code }
+//   ok        : 하나라도 정상 → 세션 정상(튕김은 그 게시물만의 문제)
+//   exception : 카나리마저 website-login/error(300011 등) → 상위 위험제어(세션 교체로 안 풀림)
+//   login     : 남은 카나리 전부 /login → 세션 한도(쿠키 리셋으로 해제)
+//   none      : 살아있는 카나리가 하나도 없음(전부 삭제) → 판정 불가, 카나리 교체 필요
+//   unknown   : 타임아웃 등
+async function canaryCheck(win) {
+  let requests = 0, sawLogin = 0, sawUnknown = 0, code = '';
   for (const u of CANARY_URLS) {
-    try {
-      const r = await collectPost(win, u);
-      if (r && r.kind === 'ok') return true;
-    } catch (e) {
-      /* 다음 카나리 시도 */
-    }
+    if (canaryDead.has(u)) continue;
+    requests += 1;
+    let r = null;
+    try { r = await collectPost(win, u); } catch (e) { r = { kind: 'unknown' }; }
+    if (!r) { sawUnknown += 1; continue; }
+    if (r.kind === 'ok') return { status: 'ok', requests, code: '' };
+    if (r.kind === 'exception') return { status: 'exception', requests, code: r.code || '' };
+    if (r.kind === 'dead') { canaryDead.add(u); continue; }
+    if (r.kind === 'login') { sawLogin += 1; continue; }
+    sawUnknown += 1;
   }
-  return false;
+  const alive = CANARY_URLS.filter((u) => !canaryDead.has(u)).length;
+  if (alive === 0) return { status: 'none', requests, code };
+  if (sawLogin > 0 && sawUnknown === 0) return { status: 'login', requests, code };
+  if (sawLogin > 0) return { status: 'login', requests, code }; // 일부 타임아웃이어도 로그인 신호 우선
+  return { status: 'unknown', requests, code };
+}
+function canaryAliveCount() { return CANARY_URLS.filter((u) => !canaryDead.has(u)).length; }
+
+// 하위 호환: 하나라도 열리면 true.
+async function canaryAlive(win) {
+  return (await canaryCheck(win)).status === 'ok';
 }
 
 function isDouyin(url) {
@@ -201,7 +234,9 @@ function isXhsPost(url) {
     const u = new URL(url);
     const host = u.hostname.replace(/^www\./, '');
     if (/^(.+\.)?xhslink\.(com|cn)$/.test(host)) return true;
-    return /\/(explore|discovery\/item)\/[A-Za-z0-9]+/.test(u.pathname);
+    if (/\/(explore|discovery\/item)\/[A-Za-z0-9]+/.test(u.pathname)) return true;
+    // 1.9.13: /user/profile/<uid>/<noteId> 형식도 게시물(noteId = 마지막 24자리 hex, 실측 게스트 열림)
+    return /\/user\/profile\/[A-Za-z0-9]+\/[0-9a-f]{24}/.test(u.pathname);
   } catch (e) {
     return false;
   }
@@ -252,12 +287,35 @@ function normalizeXhsUrl(url) {
   const s = String(url || '');
   try {
     const u = new URL(s);
-    if (u.hostname.replace(/^www\./, '').toLowerCase() === 'rednote.com') {
+    const host = u.hostname.replace(/^www\./, '').toLowerCase();
+    if (/^(.+\.)?xhslink\.(com|cn)$/.test(host)) return s; // 단축 링크는 리다이렉트로 풀림
+    // 1.9.13: 게시물 URL을 explore/<noteId>?xsec_token&xsec_source 표준형으로 통일.
+    // 실측: 같은 노트가 discovery/item 형식에선 website-login/error(300011), explore 형식에선
+    // /404(삭제)로 응답 — 형식이 판정을 흔들므로 하나로 고정한다. 토큰 값은 재인코딩 없이 원문 유지.
+    const id = xhsNoteId(s);
+    if (id) {
+      const q = (u.search || '').replace(/^\?/, '');
+      const keep = q.split('&').filter((kv) => /^(xsec_token|xsec_source)=/.test(kv));
+      return 'https://www.xiaohongshu.com/explore/' + id + (keep.length ? '?' + keep.join('&') : '');
+    }
+    if (host === 'rednote.com') {
       return 'https://www.xiaohongshu.com' + u.pathname + u.search + u.hash;
     }
     return s;
   } catch (e) {
     return s;
+  }
+}
+
+// 1.9.13: 샤오홍슈 노트 ID(24자리 hex) 추출 — /explore/<id>, /discovery/item/<id>, /user/profile/<uid>/<id>.
+function xhsNoteId(url) {
+  try {
+    const u = new URL(String(url || ''));
+    const m = u.pathname.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})(?:\/|$)/)
+      || u.pathname.match(/\/user\/profile\/[A-Za-z0-9]+\/([0-9a-f]{24})(?:\/|$)/);
+    return m ? m[1] : null;
+  } catch (e) {
+    return null;
   }
 }
 
@@ -291,6 +349,32 @@ function isDeadNoinfo(lastResult) {
   return false;
 }
 
+// 1.9.13: 비-ok 결과의 3층 분류. 최종 경로(쿼리 포함)와 차단된 리다이렉트 URL(blockedNav)을 함께 본다.
+//  'dead'      — /404?errorCode= · explore?source=404 · 홈 튕김 → 삭제(계정정지 포함). 세션과 무관.
+//  'exception' — website-login/error(error_code=300011 등) → 게시물 소실 or 상위 위험제어. 카나리로 분기.
+//  'login'     — /login?redirectPath= → 게시물 로그인벽 or 세션 한도. 카나리로 분기.
+//  'unknown'   — 그 외(타임아웃·스크립트 오류·데이터 없음).
+function classifyXhsNoinfo(res) {
+  if (!res) return { kind: 'unknown', detail: '' };
+  if (res.status === 'err') return { kind: 'unknown', detail: '스크립트 오류' };
+  if (isDeadNoinfo(res)) return { kind: 'dead', detail: String(res.path || '') };
+  const cand = [String(res.blockedNav || ''), String(res.path || '')];
+  for (const c of cand) {
+    if (!c) continue;
+    if (/website-login\/error/i.test(c)) {
+      const m = c.match(/error_code=(\d+)/);
+      return { kind: 'exception', code: m ? m[1] : '', detail: `website-login/error${m ? ' ' + m[1] : ''}` };
+    }
+    if (/captcha|verify/i.test(c)) return { kind: 'exception', code: 'captcha', detail: '보안 검증 페이지' };
+  }
+  for (const c of cand) {
+    if (c && /(^|\/)login(\?|\/|$)/i.test(c.replace(/^https?:\/\/[^/]+/, ''))) {
+      return { kind: 'login', detail: '로그인 리다이렉트' };
+    }
+  }
+  return { kind: 'unknown', detail: `데이터 없음(${res.host || ''}${String(res.path || '').split('?')[0]})` };
+}
+
 // Electron 기본 UA에는 'Electron/…' 문자열이 박혀 있어 샤오홍슈가 자동화로 탐지하고
 // website-login/error로 튕긴다(실측). 실제 Chrome UA로 위장하면 게스트로 정상 수집된다.
 // 풀에서 하나를 골라 게스트 신원마다 다른 UA를 쓴다(UA만으로 IP 차단이 풀리진 않지만,
@@ -311,8 +395,7 @@ function makeCollectorWindow(opts) {
   const show = !!(opts && opts.show);
   const partition = (opts && opts.partition) || PARTITION;
   const ua = (opts && opts.ua) || CHROME_UA;
-  const title =
-    partition === DOUYIN_PARTITION ? '수집 모니터(도우인)' : '수집 모니터(샤오홍슈)';
+  const title = /douyin/.test(partition) ? '수집 모니터(도우인)' : '수집 모니터(샤오홍슈)';
   const { BrowserWindow, session } = require('electron');
   // 세션·윈도우 양쪽에 Chrome UA 설정(요청 헤더 + navigator.userAgent 모두 위장).
   try { session.fromPartition(partition).setUserAgent(ua); } catch (e) { /* UA 설정 실패는 무시 */ }
@@ -331,7 +414,10 @@ function makeCollectorWindow(opts) {
   try {
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     const blockNav = (e, url) => {
-      if (!/^(https?:|about:)/i.test(url) || isLoginRedirect(url)) e.preventDefault();
+      if (!/^(https?:|about:)/i.test(url) || isLoginRedirect(url)) {
+        if (isLoginRedirect(url)) win.lastBlockedNav = url; // 1.9.13: 판정용으로 리다이렉트 목적지 기록
+        e.preventDefault();
+      }
     };
     win.webContents.on('will-navigate', blockNav);
     win.webContents.on('will-redirect', blockNav);
@@ -359,6 +445,7 @@ async function loadAndExtract(win, url) {
   // 이전 글 수치가 현재 행으로 오염되는 것을 차단.
   // 타임아웃 필수: 렌더러가 먹통이면 about:blank도 무한 대기 → 워커 프리즈.
   await loadWithTimeout(win, 'about:blank');
+  try { win.lastBlockedNav = null; } catch (_) { /* 무시 */ }
   // referer를 피드로 지정 — 게시물 직행(referer 없음)은 위험제어 신호가 됨.
   await loadWithTimeout(win, normalizeXhsUrl(url), { httpReferrer: 'https://www.xiaohongshu.com/explore' });
   let last = null;
@@ -370,8 +457,12 @@ async function loadAndExtract(win, url) {
       last = { status: 'err', msg: String(e && e.message) };
     }
     if (last && last.status === 'ok') return last;
+    // 로그인 리다이렉트가 차단돼 기록됐으면 더 기다릴 필요 없음(페이지는 원 URL에 머묾)
+    if (win && !win.isDestroyed() && win.lastBlockedNav && i >= 2) break;
   }
-  return last || { status: 'noinfo', path: '' };
+  const out = last || { status: 'noinfo', path: '' };
+  if (out.status !== 'ok') out.blockedNav = (win && !win.isDestroyed() && win.lastBlockedNav) || null;
+  return out;
 }
 
 // 확인불가 사유 요약 (로그 표시용). 로그인월/보안검증 = 세션·위험제어 문제이지 삭제 아님.
@@ -395,8 +486,8 @@ async function collectPost(win, url) {
   if (res && res.status === 'ok') {
     return { kind: 'ok', like: res.like, save: res.save, cmt: res.cmt, author: res.author || null };
   }
-  if (isDeadNoinfo(res)) return { kind: 'dead' };
-  return { kind: 'unknown', detail: unknownDetail(res) };
+  // 1.9.13: 'dead' | 'exception'(code) | 'login' | 'unknown'
+  return classifyXhsNoinfo(res);
 }
 
 // 프로토콜 상대(//host/...) 링크를 https 절대 URL로. 이미 절대면 그대로.
@@ -611,7 +702,11 @@ module.exports = {
   longBreak,
   warmupXhs,
   canaryAlive,
+  canaryCheck,
+  canaryAliveCount,
   CANARY_URLS,
+  classifyXhsNoinfo,
+  xhsNoteId,
   rand,
   setPacing,
   downshiftPacing,
@@ -634,6 +729,7 @@ module.exports = {
   parseCount,
   pickChromeUa,
   nextXhsPartition,
+  nextDouyinPartition,
   makeCollectorWindow,
   makeMobileWindow,
   confirmDeletedMobile,
