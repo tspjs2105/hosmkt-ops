@@ -29,6 +29,7 @@ const runner = require('./src/runner');
 const journal = require('./src/journal');
 const updater = require('./src/updater');
 const statusReporter = require('./src/status-reporter');
+const slackNotifier = require('./src/slack-notifier');
 
 let mainWindow = null;
 let cronJob = null;
@@ -115,23 +116,46 @@ function sendLog(msg) {
 
 // 1.9.0: 실행 상태 리포터(외부 대시보드용). 실행/큐 시작 시 생성, 종료 시 finish.
 let statusRep = null;
+let slackRep = null;
 function startStatusReporter(cfg, modeLabel) {
   statusRep = null;
-  if (!cfg.statusSheetId || !cfg.serviceKeyPath) return;
+  slackRep = null;
+  const wantSheet = !!(cfg.statusSheetId && cfg.serviceKeyPath);
+  // 1.9.3: 슬랙 알림은 상태 시트와 독립적으로 동작(둘 중 하나만 설정해도 됨).
+  const notifier = slackNotifier.makeNotifier({
+    webhookUrl: cfg.slackWebhookUrl,
+    hourStart: Number(cfg.slackHourStart) >= 0 ? Number(cfg.slackHourStart) : 9,
+    hourEnd: Number(cfg.slackHourEnd) >= 0 ? Number(cfg.slackHourEnd) : 19,
+    stepPct: Number(cfg.slackStepPct) > 0 ? Number(cfg.slackStepPct) : 10,
+    log: sendLog,
+  });
+  if (!wantSheet && !notifier.enabled) return;
+  slackRep = notifier.enabled ? notifier : null;
   try {
-    // makeSheetsClient는 { sheets, clientEmail } 래퍼를 반환 — 반드시 구조분해(1.9.2 수정).
-    const { sheets } = makeSheetsClient(cfg.serviceKeyPath);
-    statusRep = statusReporter.makeReporter({ sheets, spreadsheetId: cfg.statusSheetId, version: app.getVersion(), log: sendLog });
+    let sheets = null;
+    if (wantSheet) {
+      // makeSheetsClient는 { sheets, clientEmail } 래퍼를 반환 — 반드시 구조분해(1.9.2 수정).
+      sheets = makeSheetsClient(cfg.serviceKeyPath).sheets;
+    }
+    statusRep = statusReporter.makeReporter({
+      sheets,
+      spreadsheetId: wantSheet ? cfg.statusSheetId : '',
+      version: app.getVersion(),
+      log: sendLog,
+      onUpdate: slackRep ? (st, frac) => slackRep.update(st, frac) : null,
+    });
     statusRep.start(modeLabel);
+    if (slackRep) slackRep.start(statusRep._st);
   } catch (e) {
     statusRep = null;
     sendLog(`[상태공유] 시작 실패(무시): ${e && e.message ? e.message : e}`);
   }
 }
 async function finishStatusReporter(finalState, counters) {
-  const rep = statusRep;
-  statusRep = null;
+  const rep = statusRep; const slk = slackRep;
+  statusRep = null; slackRep = null;
   if (rep) { try { await rep.finish(finalState, counters); } catch (e) { /* 무시 */ } }
+  if (slk && rep) { try { slk.finish(finalState, rep._st, counters || {}); } catch (e) { /* 무시 */ } }
 }
 
 function notify(title, body) {

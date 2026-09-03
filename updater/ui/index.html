@@ -369,6 +369,25 @@
               <input type="text" id="statusSheetId" placeholder="상태 시트 ID 또는 URL (비우면 공유 안 함)" style="max-width:340px" />
               <span class="path">실행 진행률을 이 시트에 30초마다 기록 → 웹 대시보드에서 표시</span>
             </div>
+            <div class="row">
+              <label class="lbl" for="slackWebhookUrl">슬랙 알림</label>
+              <input type="text" id="slackWebhookUrl" placeholder="Slack Incoming Webhook URL (비우면 알림 안 함)" style="max-width:340px" />
+            </div>
+            <div class="row">
+              <label class="lbl"></label>
+              <span class="path">진행 알림</span>
+              <select id="slackHourStart" class="sm" style="min-width:auto; flex:0 0 auto"></select>
+              <span class="tilde">~</span>
+              <select id="slackHourEnd" class="sm" style="min-width:auto; flex:0 0 auto"></select>
+              <span class="path">시(KST) ·</span>
+              <select id="slackStepPct" style="min-width:auto; flex:0 0 auto">
+                <option value="5">5%</option>
+                <option value="10">10%</option>
+                <option value="20">20%</option>
+                <option value="25">25%</option>
+              </select>
+              <span class="path">단위 · 시작/완료/실패는 시간대와 무관하게 항상 알림</span>
+            </div>
           </div>
           <div class="hint">마스터·병원 시트 모두에 위 이메일을 편집자로 공유하세요. 변경 즉시 저장됩니다.</div>
         </section>
@@ -478,6 +497,10 @@
         renderQueueList();
         $('updateRepo').value = cfg.updateRepo || '';
         $('statusSheetId').value = cfg.statusSheetId || '';
+        $('slackWebhookUrl').value = cfg.slackWebhookUrl || '';
+        fillHourSelect('slackHourStart', cfg.slackHourStart != null ? cfg.slackHourStart : 9);
+        fillHourSelect('slackHourEnd', cfg.slackHourEnd != null ? cfg.slackHourEnd : 19);
+        $('slackStepPct').value = String(cfg.slackStepPct || 10);
         $('curVerLabel').textContent = cfg.appVersion ? '현재 v' + cfg.appVersion : '';
         syncRunEnabled();
       }
@@ -528,6 +551,31 @@
         e.target.value = v;
         window.api.saveConfig({ updateRepo: v });
       });
+      // 1.9.3: 슬랙 알림 설정
+      function fillHourSelect(id, val) {
+        const sel = $(id);
+        if (!sel.options.length) {
+          let html = '';
+          for (let h = 0; h < 24; h++) html += '<option value="' + h + '">' + String(h).padStart(2, '0') + '</option>';
+          sel.innerHTML = html;
+        }
+        sel.value = String(val);
+      }
+      $('slackWebhookUrl').addEventListener('change', (e) => {
+        const v = String(e.target.value || '').trim();
+        e.target.value = v;
+        window.api.saveConfig({ slackWebhookUrl: v });
+      });
+      $('slackHourStart').addEventListener('change', (e) =>
+        window.api.saveConfig({ slackHourStart: parseInt(e.target.value, 10) })
+      );
+      $('slackHourEnd').addEventListener('change', (e) =>
+        window.api.saveConfig({ slackHourEnd: parseInt(e.target.value, 10) })
+      );
+      $('slackStepPct').addEventListener('change', (e) =>
+        window.api.saveConfig({ slackStepPct: parseInt(e.target.value, 10) })
+      );
+
       // 1.9.0: 상태 공유 시트 저장(URL 붙여넣기 → /d/<ID> 추출)
       $('statusSheetId').addEventListener('change', (e) => {
         const v = extractSheetId(e.target.value);

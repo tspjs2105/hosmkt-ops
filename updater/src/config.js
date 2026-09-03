@@ -24,6 +24,13 @@ const DEFAULTS = {
   updateRepo: '',
   // 1.9.0: 실행 상태 공유용 시트 ID. 빈 값이면 상태 공유 안 함(기존과 동일 동작).
   statusSheetId: '',
+  // 1.9.3: 슬랙 진행 알림(Incoming Webhook). URL이 비면 알림 안 함.
+  //  - 진행 알림은 slackHourStart~slackHourEnd(KST) 사이에서만, slackStepPct(%) 단위로.
+  //  - 시작/완료/실패는 시간대와 무관하게 항상 1회.
+  slackWebhookUrl: '',
+  slackHourStart: 9,
+  slackHourEnd: 19,
+  slackStepPct: 10,
   masterTab: '', // 빈 값 = 현재 월 탭 자동
   rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
   rangeStartMonth: 1,     // 기간 시작 월(1~12)

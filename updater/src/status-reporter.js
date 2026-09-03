@@ -11,7 +11,9 @@ const HEADERS = ['갱신시각', '상태', '실행모드', '마스터/작업', '
 const WRITE_INTERVAL_MS = 30000; // 통상 쓰기 간격
 const TICK_MS = 10000;           // dirty 검사 주기
 
-function makeReporter({ sheets, spreadsheetId, version = '', log = () => {} }) {
+function makeReporter({ sheets, spreadsheetId, version = '', log = () => {}, onUpdate = null }) {
+  // 1.9.3: spreadsheetId가 비어도 동작(시트 기록만 생략) — 슬랙 알림만 쓰는 구성 지원.
+  const sheetEnabled = !!spreadsheetId;
   // 방어: makeSheetsClient의 { sheets, clientEmail } 래퍼가 그대로 들어와도 동작하게 언랩.
   if (sheets && !sheets.spreadsheets && sheets.sheets && sheets.sheets.spreadsheets) sheets = sheets.sheets;
   const st = {
@@ -56,8 +58,11 @@ function makeReporter({ sheets, spreadsheetId, version = '', log = () => {} }) {
     if (!force && !dirty) return;
     writing = true;
     try {
-      await ensureTab();
       const pct = Math.round(frac() * 100);
+      // 슬랙 등 외부 소비자에 먼저 통지(시트 실패와 무관하게 동작해야 함).
+      if (onUpdate) { try { onUpdate(st, frac()); } catch (e) { /* 무시 */ } }
+      if (!sheetEnabled) { lastWrite = now; dirty = false; return; }
+      await ensureTab();
       const row = [
         new Date().toISOString(), st.상태, st.모드, st.작업, st.큐,
         st.월, st.mN ? `${st.mI}/${st.mN}` : '',
