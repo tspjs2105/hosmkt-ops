@@ -72,6 +72,8 @@ const PACING_PROFILES = {
   veryslow: { label: '매우 느림', humanMin: 8000, humanMax: 15000, breakEvery: 12, breakMin: 60000, breakMax: 120000 },
 };
 const DEFAULT_PACING = 'normal';
+// 빠름→매우 느림 순서. 적응형 다운시프트(차단 클러스터 발생 시 한 단계 느리게)에 사용.
+const PACING_ORDER = ['fast', 'normal', 'slow', 'veryslow'];
 // 현재 페이싱(가변). setPacing으로 교체 — humanSleep/longBreak/LONG_BREAK_EVERY가 이 객체를 읽는다.
 const PACE = { ...PACING_PROFILES[DEFAULT_PACING], profile: DEFAULT_PACING };
 // 실행 시작 시 runner가 config.pacingProfile로 호출. 알 수 없는 값이면 기본(normal)으로 폴백.
@@ -79,6 +81,14 @@ function setPacing(name) {
   const key = Object.prototype.hasOwnProperty.call(PACING_PROFILES, name) ? name : DEFAULT_PACING;
   Object.assign(PACE, PACING_PROFILES[key], { profile: key });
   return key;
+}
+// 적응형 다운시프트: 현재 프로필을 한 단계 느리게 내린다(veryslow에서 멈춤). 새 프로필 key 반환.
+// 차단 클러스터가 터질 때마다 runner가 호출 — 고정 속도로 갈아 조기 종료되는 대신 남은 구간을
+// 점점 부드럽게 해 완주 확률을 높인다. 사용자가 고른 tier보다 빨라지는 일은 없다(느려지기만).
+function downshiftPacing() {
+  const i = PACING_ORDER.indexOf(PACE.profile);
+  if (i < 0 || i >= PACING_ORDER.length - 1) return PACE.profile; // 알 수 없음/이미 최저 속도
+  return setPacing(PACING_ORDER[i + 1]);
 }
 const XHS_RECYCLE_EVERY = 15; // 게스트 xhs N게시물마다 수집창 재생성(렌더러 힙 누수 상한)
 const XHS_ROTATE_EVERY = 60; // N게시물마다 게스트 신원(쿠키+UA) 통째 교체 — 소프트 per-게스트 한도 예방 리셋
@@ -595,7 +605,9 @@ module.exports = {
   canaryAlive,
   rand,
   setPacing,
+  downshiftPacing,
   PACING_PROFILES,
+  PACING_ORDER,
   PACE,
   XHS_RECYCLE_EVERY,
   XHS_ROTATE_EVERY,
@@ -699,6 +711,17 @@ if (require.main === module) {
   assert.strictEqual(setPacing('없는값'), 'normal', '알 수 없는 프로필 → normal 폴백');
   assert.strictEqual(PACE.humanMin, 3000);
   assert.ok(PACE.humanMax > PACE.humanMin, 'max>min');
+
+  // 적응형 다운시프트: 한 단계씩 느려지고 veryslow에서 멈춘다(그보다 빨라지지 않음)
+  setPacing('fast');
+  assert.strictEqual(downshiftPacing(), 'normal', 'fast → normal');
+  assert.strictEqual(downshiftPacing(), 'slow', 'normal → slow');
+  assert.strictEqual(module.exports.LONG_BREAK_EVERY, 15, 'slow 반영');
+  assert.strictEqual(downshiftPacing(), 'veryslow', 'slow → veryslow');
+  assert.strictEqual(downshiftPacing(), 'veryslow', 'veryslow에서 더 안 내려감(최저 속도 유지)');
+  assert.strictEqual(PACE.humanMin, 8000, 'veryslow 값 유지');
+  setPacing('slow');
+  assert.strictEqual(downshiftPacing(), 'veryslow', '중간 tier에서도 한 단계만');
   setPacing('normal'); // 셀프테스트 후 기본 복구
 
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore' }), true);

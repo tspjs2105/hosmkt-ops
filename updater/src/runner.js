@@ -754,7 +754,16 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
           // 즉시 종료 대신 쿨다운으로 IP 압력 완화 후 카나리 회복 확인(rotation 폭주/조기종료 방지).
           summary.clusterCooldowns = (summary.clusterCooldowns || 0) + 1;
           const cool = Math.min(90000 + (summary.clusterCooldowns - 1) * 60000, 300000);
-          emit(`    ⏸ 튕김 클러스터(연속 ${STICKY_FAIL_LIMIT}) — ${Math.round(cool / 1000)}초 쿨다운(${summary.clusterCooldowns})...`);
+          // 적응형 페이싱: 클러스터가 터질 때마다 페이싱을 한 단계 느리게 내려 남은 구간을 더
+          // 부드럽게 돈다(고정 속도로 갈아 조기 종료되는 대신 완주 확률↑). 사용자가 고른 tier보다
+          // 빨라지진 않으며, 회복해도 내려간 속도는 유지(IP 압력이 남아 있을 수 있어 보수적).
+          const paceBefore = C.PACE.profile;
+          const paceAfter = C.downshiftPacing();
+          const pp = C.PACING_PROFILES[paceAfter];
+          const paceNote = paceAfter !== paceBefore
+            ? ` · 페이싱 ↓ ${pp.label}(게시물 간 ${pp.humanMin / 1000}~${pp.humanMax / 1000}s)`
+            : ` · 페이싱 ${pp.label}(최저 속도)`;
+          emit(`    ⏸ 튕김 클러스터(연속 ${STICKY_FAIL_LIMIT}) — ${Math.round(cool / 1000)}초 쿨다운(${summary.clusterCooldowns})${paceNote}...`);
           await gatedSleep(cool, control);
           await wins.rotateXhs();
           summary.freshFailStreak = 0;
