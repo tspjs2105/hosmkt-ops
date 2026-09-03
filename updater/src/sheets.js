@@ -105,6 +105,128 @@ function currentMonthTabName(d) {
   return `${(d || new Date()).getMonth() + 1}월`;
 }
 
+// 탭 이름에서 연·월 파싱. 마스터 시트 월 탭은 'YY년 M월'(예: '26년 8월' = 2026년 8월) 형식.
+//   'YY년 M월'/'YYYY년 M월' → {year, month, ord}. 연도 없는 'N월'은 현재 연도로 가정(하위호환).
+//   '요약'/'로그인정보'/'6.기자단' 등은 null.
+//   ord = year*12 + month (연·월을 하나의 정렬키로) — 연도 넘나드는 범위 비교에 사용.
+function parseYearMonth(name, curYear) {
+  const str = String(name == null ? '' : name).trim();
+  let m = /^(\d{2,4})\s*년\s*(\d{1,2})\s*월$/.exec(str);
+  if (m) {
+    let y = parseInt(m[1], 10);
+    if (y < 100) y += 2000;
+    const mo = parseInt(m[2], 10);
+    if (mo < 1 || mo > 12) return null;
+    return { name: str, year: y, month: mo, ord: y * 12 + mo };
+  }
+  m = /^(\d{1,2})\s*월$/.exec(str);
+  if (m) {
+    const mo = parseInt(m[1], 10);
+    if (mo < 1 || mo > 12) return null;
+    const y = curYear || new Date().getFullYear();
+    return { name: str, year: y, month: mo, ord: y * 12 + mo };
+  }
+  return null;
+}
+
+// 2자리 연도 라벨: 2026 → '26'
+function yy(year) { return String(year % 100).padStart(2, '0'); }
+function ymLabel(year, month) { return `${yy(year)}년 ${month}월`; }
+
+// 탭 목록에서 연·월 탭만 골라 (연,월) 오름차순 정렬. 반환: [{ name, year, month, ord }]
+function orderedMonthTabs(allTabs, curYear) {
+  const arr = [];
+  for (const t of allTabs || []) {
+    const p = parseYearMonth(t, curYear);
+    if (p) arr.push(p);
+  }
+  arr.sort((a, b) => a.ord - b.ord);
+  return arr;
+}
+
+// 현재 연·월에 해당하는 실제 탭 이름을 목록에서 찾는다(없으면 null).
+function currentYearMonthTab(allTabs, d) {
+  const now = d || new Date();
+  const ord = now.getFullYear() * 12 + (now.getMonth() + 1);
+  const found = orderedMonthTabs(allTabs, now.getFullYear()).find((x) => x.ord === ord);
+  return found ? found.name : null;
+}
+
+function _clampMonth(v, dflt) {
+  const n = parseInt(v, 10);
+  return n >= 1 && n <= 12 ? n : dflt;
+}
+
+// 대상 탭 설정을 실제 처리 계획으로 해석. 순수 함수.
+// cfg.masterTab: 'all' | 'range' | 'auto'/'' | '<탭명>'(지정)
+// 기간(range): rangeStartYear/rangeStartMonth, rangeEndMode('current'|'fixed')/rangeEndYear/rangeEndMonth
+// allTabs: 마스터 전체 탭 이름 배열(월 탭·현재월 탭 판정용).
+// 반환: { mode, modeLabel, months:[탭명...], startOrd, endOrd }
+function resolveScope(cfg, allTabs, d) {
+  const mt = cfg && cfg.masterTab;
+  const now = d || new Date();
+  const curYear = now.getFullYear();
+  const curMonth = now.getMonth() + 1;
+  const nowOrd = curYear * 12 + curMonth;
+  const parsed = orderedMonthTabs(allTabs, curYear);
+
+  if (mt === 'all') {
+    return { mode: 'all', modeLabel: '전체', months: parsed.map((x) => x.name), startOrd: null, endOrd: null };
+  }
+  if (mt === 'range') {
+    const sy = parseInt(cfg.rangeStartYear, 10) || curYear;
+    const sm = _clampMonth(cfg.rangeStartMonth, 1);
+    let ey, em;
+    if (cfg.rangeEndMode === 'fixed' && parseInt(cfg.rangeEndYear, 10)) {
+      ey = parseInt(cfg.rangeEndYear, 10);
+      em = _clampMonth(cfg.rangeEndMonth, curMonth);
+    } else {
+      ey = curYear; em = curMonth; // 'current'
+    }
+    let startOrd = sy * 12 + sm, endOrd = ey * 12 + em;
+    if (startOrd > endOrd) { const t = startOrd; startOrd = endOrd; endOrd = t; }
+    const loY = Math.floor((startOrd - 1) / 12), loM = startOrd - loY * 12;
+    const hiY = Math.floor((endOrd - 1) / 12), hiM = endOrd - hiY * 12;
+    const months = parsed.filter((x) => x.ord >= startOrd && x.ord <= endOrd).map((x) => x.name);
+    return {
+      mode: 'range',
+      modeLabel: `기간 ${ymLabel(loY, loM)}~${ymLabel(hiY, hiM)}`,
+      months, startOrd, endOrd,
+    };
+  }
+  if (mt && mt !== 'auto') {
+    return { mode: 'specific', modeLabel: '지정 월', months: [mt], startOrd: null, endOrd: null };
+  }
+  // auto(현재 월): 실제 탭 목록에서 이번 연·월 탭을 찾음. 없으면 빈 목록(runner가 안내).
+  const cur = parsed.find((x) => x.ord === nowOrd);
+  return { mode: 'auto', modeLabel: '자동·현재 월', months: cur ? [cur.name] : [], startOrd: nowOrd, endOrd: nowOrd };
+}
+
+// 이어하기 저널 검증용 스코프 키(allTabs 불필요 — cfg+현재시각만으로 결정).
+// 대상 탭 설정이 바뀌거나 월이 넘어가면 키가 달라져 이전 진행을 새로 시작한다.
+function scopeKey(cfg, d) {
+  const mt = cfg && cfg.masterTab;
+  const now = d || new Date();
+  const curYear = now.getFullYear();
+  const nowOrd = curYear * 12 + (now.getMonth() + 1);
+  if (mt === 'all') return 'all';
+  if (mt === 'range') {
+    const sy = parseInt(cfg.rangeStartYear, 10) || curYear;
+    const sm = _clampMonth(cfg.rangeStartMonth, 1);
+    let eo;
+    if (cfg.rangeEndMode === 'fixed' && parseInt(cfg.rangeEndYear, 10)) {
+      eo = parseInt(cfg.rangeEndYear, 10) * 12 + _clampMonth(cfg.rangeEndMonth, 1);
+    } else {
+      eo = nowOrd;
+    }
+    let so = sy * 12 + sm;
+    if (so > eo) { const t = so; so = eo; eo = t; }
+    return `range:${so}-${eo}`;
+  }
+  if (mt && mt !== 'auto') return mt;
+  return `ym:${nowOrd}`;
+}
+
 // 수집상태 열 기입용 로컬 타임스탬프 'YYYY-MM-DD HH:mm'.
 function nowStamp(d) {
   const dt = d || new Date();
@@ -292,6 +414,11 @@ module.exports = {
   todayIso,
   nowStamp,
   currentMonthTabName,
+  parseYearMonth,
+  orderedMonthTabs,
+  currentYearMonthTab,
+  resolveScope,
+  scopeKey,
   colToA1,
   extractSheetId,
   makeSheetsClient,
@@ -411,6 +538,47 @@ if (require.main === module) {
 
   // currentMonthTabName
   assert.strictEqual(currentMonthTabName(new Date(2026, 6, 5)), '7월');
+
+  // parseYearMonth
+  assert.deepStrictEqual(parseYearMonth('26년 8월'), { name: '26년 8월', year: 2026, month: 8, ord: 2026 * 12 + 8 });
+  assert.deepStrictEqual(parseYearMonth('25년 1월'), { name: '25년 1월', year: 2025, month: 1, ord: 2025 * 12 + 1 });
+  assert.strictEqual(parseYearMonth('요약'), null);
+  assert.strictEqual(parseYearMonth('로그인정보'), null);
+  assert.strictEqual(parseYearMonth('13월'), null);
+  assert.deepStrictEqual(parseYearMonth('2026년 3월'), { name: '2026년 3월', year: 2026, month: 3, ord: 2026 * 12 + 3 });
+  assert.strictEqual(parseYearMonth('8월', 2026).year, 2026);
+
+  const TABS = ['요약', '로그인정보', '25년 1월', '25년 2월', '25년 11월', '25년 12월', '26년 1월', '26년 7월', '26년 8월'];
+  assert.deepStrictEqual(
+    orderedMonthTabs(TABS, 2026).map((x) => x.name),
+    ['25년 1월', '25년 2월', '25년 11월', '25년 12월', '26년 1월', '26년 7월', '26년 8월']
+  );
+  assert.strictEqual(currentYearMonthTab(TABS, new Date(2026, 7, 15)), '26년 8월');
+  assert.strictEqual(currentYearMonthTab(TABS, new Date(2026, 8, 15)), null);
+
+  const D = new Date(2026, 7, 15); // 2026-08
+  const rAll = resolveScope({ masterTab: 'all' }, TABS, D);
+  assert.strictEqual(rAll.mode, 'all');
+  assert.strictEqual(rAll.months.length, 7);
+  assert.strictEqual(rAll.months[0], '25년 1월');
+  assert.strictEqual(rAll.months[rAll.months.length - 1], '26년 8월');
+  const rRange = resolveScope({ masterTab: 'range', rangeStartYear: 2025, rangeStartMonth: 12, rangeEndMode: 'fixed', rangeEndYear: 2026, rangeEndMonth: 7 }, TABS, D);
+  assert.strictEqual(rRange.modeLabel, '기간 25년 12월~26년 7월');
+  assert.deepStrictEqual(rRange.months, ['25년 12월', '26년 1월', '26년 7월']);
+  const rCur = resolveScope({ masterTab: 'range', rangeStartYear: 2025, rangeStartMonth: 11, rangeEndMode: 'current' }, TABS, D);
+  assert.strictEqual(rCur.modeLabel, '기간 25년 11월~26년 8월');
+  assert.deepStrictEqual(rCur.months, ['25년 11월', '25년 12월', '26년 1월', '26년 7월', '26년 8월']);
+  const rAuto = resolveScope({ masterTab: 'auto' }, TABS, D);
+  assert.deepStrictEqual(rAuto.months, ['26년 8월']);
+  const rSpec = resolveScope({ masterTab: '25년 3월' }, TABS, D);
+  assert.strictEqual(rSpec.mode, 'specific');
+  assert.deepStrictEqual(rSpec.months, ['25년 3월']);
+
+  assert.strictEqual(scopeKey({ masterTab: 'all' }, D), 'all');
+  assert.strictEqual(scopeKey({ masterTab: 'range', rangeStartYear: 2025, rangeStartMonth: 12, rangeEndMode: 'current' }, D), 'range:' + (2025 * 12 + 12) + '-' + (2026 * 12 + 8));
+  assert.strictEqual(scopeKey({ masterTab: '25년 3월' }, D), '25년 3월');
+  assert.strictEqual(scopeKey({ masterTab: 'auto' }, D), 'ym:' + (2026 * 12 + 8));
+  assert.strictEqual(scopeKey({ masterTab: '' }, D), 'ym:' + (2026 * 12 + 8));
 
   // nowStamp: 로컬 'YYYY-MM-DD HH:mm' (수집상태 스탬프)
   assert.strictEqual(nowStamp(new Date(2026, 6, 5, 9, 3)), '2026-07-05 09:03');

@@ -15,6 +15,11 @@ const DEFAULTS = {
   scheduleEnabled: true,
   masterSheetId: '17kM5Y8pDEsbfOfx_06labexKV2-13CzhrF2FKfAsjYk',
   masterTab: '', // 빈 값 = 현재 월 탭 자동
+  rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
+  rangeStartMonth: 1,     // 기간 시작 월(1~12)
+  rangeEndMode: 'current',// 'current'(이번 연·월까지 자동) | 'fixed'
+  rangeEndYear: null,     // rangeEndMode='fixed'일 때 끝 연도
+  rangeEndMonth: null,    // rangeEndMode='fixed'일 때 끝 월(1~12)
   // 맥: 개발용 하드코딩 경로. 윈도우: 빈 값 → 사용자가 UI 파일선택으로 지정.
   serviceKeyPath: process.platform === 'darwin' ? '/Users/user/Workspace/HosMKT/hosmkt-updater/hosmkt-service.json' : '',
   showBrowser: true,

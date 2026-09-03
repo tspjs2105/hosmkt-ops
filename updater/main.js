@@ -24,7 +24,7 @@ app.on('web-contents-created', (_e, contents) => {
 });
 
 const { loadConfig, saveConfig, PRESET_SITES } = require('./src/config');
-const { readServiceEmail, makeSheetsClient, getSheetTabs, todayIso, getMasterHospitals, currentMonthTabName } = require('./src/sheets');
+const { readServiceEmail, makeSheetsClient, getSheetTabs, todayIso, getMasterHospitals, currentMonthTabName, currentYearMonthTab, scopeKey } = require('./src/sheets');
 const runner = require('./src/runner');
 const journal = require('./src/journal');
 
@@ -144,9 +144,7 @@ async function decideResume(trigger) {
 
   // 저널이 다른 마스터 탭 기준이면 완료 목록을 신뢰할 수 없음 — 새로 시작.
   const cfg = loadConfig();
-  const expectedTab = cfg.masterTab === 'all'
-    ? 'all'
-    : (cfg.masterTab && cfg.masterTab !== 'auto' ? cfg.masterTab : currentMonthTabName());
+  const expectedTab = scopeKey(cfg);
   if (p.tab && p.tab !== expectedTab) {
     sendLog(`미완료 저널이 다른 탭(${p.tab}) 기준 — 새로 시작합니다.`);
     return { resume: false };
@@ -357,7 +355,14 @@ ipcMain.handle('list-hospitals', async () => {
   if (!cfg.masterSheetId) return { error: '마스터 시트 ID가 설정되지 않았습니다.' };
   try {
     const { sheets } = makeSheetsClient(cfg.serviceKeyPath);
-    const monthTab = cfg.masterTab && cfg.masterTab !== 'auto' ? cfg.masterTab : currentMonthTabName();
+    // 병원 선택 미리보기용 — 지정 탭이면 그 탭, 그 외(all/range/auto)는 현재 연·월 탭으로 미리보기.
+    let monthTab;
+    if (cfg.masterTab && cfg.masterTab !== 'auto' && cfg.masterTab !== 'all' && cfg.masterTab !== 'range') {
+      monthTab = cfg.masterTab;
+    } else {
+      const allTabs = await getSheetTabs(sheets, cfg.masterSheetId);
+      monthTab = currentYearMonthTab(allTabs) || currentMonthTabName();
+    }
     const hospitals = await getMasterHospitals(sheets, cfg.masterSheetId, monthTab);
     return { hospitals: hospitals.map((h) => ({ name: h.name, note: h.note || '' })) };
   } catch (err) {

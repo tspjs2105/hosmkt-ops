@@ -169,7 +169,60 @@
         white-space: pre-wrap;
         word-break: break-all;
       }
-    </style>
+    
+      /* ── 진행 상태 배너 ── */
+      #runbanner {
+        display: flex; align-items: flex-start; gap: 14px;
+        border-left: 4px solid var(--accent);
+        margin-bottom: 12px;
+      }
+      #runbanner.idle { border-left-color: var(--border); }
+      #runbanner.done { border-left-color: var(--ok); }
+      #runbanner .bdot {
+        width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
+        flex: 0 0 auto; margin-top: 5px;
+        box-shadow: 0 0 0 0 rgba(47,111,237,.5); animation: bpulse 1.4s infinite;
+      }
+      #runbanner.idle .bdot { background: #c2c7cf; animation: none; }
+      #runbanner.done .bdot { background: var(--ok); animation: none; }
+      @keyframes bpulse {
+        0% { box-shadow: 0 0 0 0 rgba(47,111,237,.45); }
+        70% { box-shadow: 0 0 0 8px rgba(47,111,237,0); }
+        100% { box-shadow: 0 0 0 0 rgba(47,111,237,0); }
+      }
+      #runbanner .bmain { flex: 1; min-width: 0; }
+      #runbanner .bhead { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .bmonth { display: inline-block; background: #eaf1fe; color: var(--accent); border-radius: 6px; padding: 1px 9px; font-weight: 700; }
+      #runbanner.done .bmonth { background: #e7f4ee; color: var(--ok); }
+      .bmodetag { font-size: 11px; font-weight: 600; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; background: #fafbfc; }
+      #runbanner .bsub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+      .bsites { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+      .bsites .blead { font-size: 12px; color: var(--muted); margin-right: 2px; }
+      .bsite { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; display: inline-flex; align-items: center; gap: 5px; }
+      .bsite.xhs { color: #d43c4a; background: #fdecee; }
+      .bsite.dy  { color: #111827; background: #eceef1; }
+      .bsite.off { color: #aeb4bc; background: #f5f6f8; font-weight: 500; }
+      .bsite .bb { width: 7px; height: 7px; border-radius: 50%; }
+      .bsite.xhs .bb { background: #d43c4a; }
+      .bsite.dy .bb  { background: #111827; }
+      .bsite.off .bb { background: #cfd4da; }
+      #runbanner .bcount { font-size: 12px; color: var(--muted); text-align: right; flex: 0 0 auto; white-space: nowrap; }
+      #runbanner .bcount b { color: var(--text); font-size: 15px; }
+      .bprog { margin-top: 10px; }
+      .bprog-track { height: 6px; background: #eef0f3; border-radius: 4px; overflow: hidden; }
+      .bprog-fill { height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .3s; }
+      #runbanner.done .bprog-fill { background: var(--ok); }
+      .bchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+      .bchip { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: #fafbfc; }
+      .bchip.done { color: var(--ok); border-color: #bfe3cf; background: #eef8f2; }
+      .bchip.now { color: #fff; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+      .bchip.now::before { content: "▶ "; }
+      /* 기간 지정 박스 */
+      .range-box { display: none; align-items: center; gap: 8px; margin-top: 4px; padding: 10px 12px; background: #f8faff; border: 1px dashed #c7d6f7; border-radius: 8px; }
+      .range-box.on { display: flex; }
+      .range-box .rlbl { font-size: 12px; color: var(--accent); font-weight: 600; }
+      .range-box .tilde { color: var(--muted); font-weight: 600; }
+</style>
   </head>
   <body>
     <main>
@@ -215,7 +268,16 @@
                 <option value="" disabled selected>탭 선택…</option>
                 <option value="auto">자동(현재 월)</option>
                 <option value="all">전체(모든 탭)</option>
+                <option value="range">기간 지정</option>
               </select>
+            </div>
+            <div class="range-box" id="rangeBox">
+              <span class="rlbl">기간</span>
+              <select id="rStartYear" class="sm" style="min-width:auto"></select>
+              <select id="rStartMonth" class="sm" style="min-width:auto"></select>
+              <span class="tilde">~</span>
+              <select id="rEndYear" class="sm" style="min-width:auto"></select>
+              <select id="rEndMonth" class="sm" style="min-width:auto"></select>
             </div>
             <div class="row">
               <label class="lbl">병원 선택</label>
@@ -251,6 +313,21 @@
           </div>
         </section>
       </div>
+
+      <!-- 진행 상태 배너 -->
+      <section id="runbanner" class="idle">
+        <span class="bdot"></span>
+        <div class="bmain">
+          <div class="bhead" id="bnHead">대기 중</div>
+          <div class="bsub" id="bnSub"></div>
+          <div class="bsites" id="bnSites"></div>
+          <div class="bprog" id="bnProg" style="display:none">
+            <div class="bprog-track"><div class="bprog-fill" id="bnFill"></div></div>
+            <div class="bchips" id="bnChips"></div>
+          </div>
+        </div>
+        <div class="bcount" id="bnCount"></div>
+      </section>
 
       <!-- 로그 (탭 무관 상시) -->
       <section id="logSection">
@@ -298,6 +375,9 @@
         $('runMode').value = cfg.runMode || 'full';
         $('masterSheetId').value = cfg.masterSheetId;
         savedTab = cfg.masterTab || '';
+        lastCfg = cfg;
+        applyRangeUi(cfg);
+        $('rangeBox').classList.toggle('on', savedTab === 'range');
         $('keyPath').textContent = cfg.serviceKeyPath || '선택된 파일 없음';
         $('clientEmail').innerHTML = cfg.clientEmail ? '공유 대상: <b>' + cfg.clientEmail + '</b>' : '';
         syncRunEnabled();
@@ -310,14 +390,20 @@
         sel.innerHTML =
           '<option value="" disabled>탭 선택…</option>' +
           '<option value="auto">자동(현재 월)</option>' +
-          '<option value="all">전체(모든 탭)</option>';
+          '<option value="all">전체(모든 탭)</option>' +
+          '<option value="range">기간 지정</option>';
         for (const t of tabs) {
           const opt = document.createElement('option');
           opt.value = t;
           opt.textContent = t;
           sel.appendChild(opt);
         }
-        const canSelect = savedTab === 'auto' || savedTab === 'all' || tabs.includes(savedTab);
+        // 기간 지정용 연도 목록을 실제 탭에서 뽑아 채운다(잘못된 연도 선택 방지).
+        const _years = [];
+        for (const t of tabs) { const mm = /^(\d{2,4})\s*년/.exec(String(t).trim()); if (mm) { let y = parseInt(mm[1], 10); if (y < 100) y += 2000; if (_years.indexOf(y) === -1) _years.push(y); } }
+        populateRangeYears(_years);
+        if (lastCfg) applyRangeUi(lastCfg);
+        const canSelect = savedTab === 'auto' || savedTab === 'all' || savedTab === 'range' || tabs.includes(savedTab);
         sel.value = canSelect ? savedTab : '';
         if (!canSelect) savedTab = '';
         syncRunEnabled();
@@ -342,6 +428,7 @@
       $('masterTab').addEventListener('change', (e) => {
         savedTab = e.target.value;
         window.api.saveConfig({ masterTab: savedTab });
+        $('rangeBox').classList.toggle('on', savedTab === 'range');
         // 탭이 바뀌면 이전 탭 기준 병원 선택 목록은 무효 — 그대로 실행하면
         // 새 탭 병원 전체가 [선택 제외]로 조용히 스킵될 수 있음.
         if (hospitalsLoaded) {
@@ -537,6 +624,143 @@
           '── 이전 로그 ──\n' + lines.join('\n') + '\n── 현재 세션 ──\n' + prev;
         logEl.scrollTop = logEl.scrollHeight;
       });
+
+
+      // ── 기간 지정: 연·월 셀렉트 ──
+      let lastCfg = null;
+      function fillMonthSel(sel) {
+        sel.innerHTML = '';
+        for (let m = 1; m <= 12; m++) sel.insertAdjacentHTML('beforeend', '<option value="' + m + '">' + m + '월</option>');
+      }
+      function populateRangeYears(years) {
+        const cur = new Date().getFullYear();
+        let ys = (years && years.length) ? years.slice() : [cur];
+        if (ys.indexOf(cur) === -1) ys.push(cur);
+        ys = Array.from(new Set(ys)).sort((a, b) => a - b);
+        const opt = (y) => '<option value="' + y + '">' + String(y % 100).padStart(2, '0') + '년</option>';
+        $('rStartYear').innerHTML = ys.map(opt).join('');
+        $('rEndYear').innerHTML = '<option value="current">현재(자동)</option>' + ys.map(opt).join('');
+      }
+      function syncEndMonthVis() {
+        $('rEndMonth').style.display = ($('rEndYear').value === 'current') ? 'none' : '';
+      }
+      (function initRangeSelects() {
+        fillMonthSel($('rStartMonth'));
+        fillMonthSel($('rEndMonth'));
+        populateRangeYears(null);
+        const saveStart = () => window.api.saveConfig({ rangeStartYear: parseInt($('rStartYear').value, 10), rangeStartMonth: parseInt($('rStartMonth').value, 10) });
+        const saveEnd = () => {
+          if ($('rEndYear').value === 'current') {
+            window.api.saveConfig({ rangeEndMode: 'current' });
+          } else {
+            window.api.saveConfig({ rangeEndMode: 'fixed', rangeEndYear: parseInt($('rEndYear').value, 10), rangeEndMonth: parseInt($('rEndMonth').value, 10) });
+          }
+          syncEndMonthVis();
+        };
+        $('rStartYear').addEventListener('change', saveStart);
+        $('rStartMonth').addEventListener('change', saveStart);
+        $('rEndYear').addEventListener('change', saveEnd);
+        $('rEndMonth').addEventListener('change', saveEnd);
+      })();
+      function applyRangeUi(cfg) {
+        const cur = new Date().getFullYear();
+        $('rStartYear').value = String((cfg && cfg.rangeStartYear) || cur);
+        $('rStartMonth').value = String((cfg && cfg.rangeStartMonth) || 1);
+        if (cfg && cfg.rangeEndMode === 'fixed' && cfg.rangeEndYear) {
+          $('rEndYear').value = String(cfg.rangeEndYear);
+          $('rEndMonth').value = String(cfg.rangeEndMonth || 1);
+        } else {
+          $('rEndYear').value = 'current';
+        }
+        syncEndMonthVis();
+      }
+
+      // ── 진행 배너 상태 ──
+      const bn = { months: [], curIdx: -1, mode: '', sites: '', hosp: '', hospN: 0, updated: 0, done: false, i: 0, n: 0 };
+      function renderSites(elId, label) {
+        const has = (k) => (label || '').indexOf(k) !== -1;
+        const badge = (on, cls, name) => '<span class="bsite ' + (on ? cls : 'off') + '"><span class="bb"></span>' + name + '</span>';
+        $(elId).innerHTML = '<span class="blead">대상</span>' + badge(has('샤오홍슈'), 'xhs', '샤오홍슈') + badge(has('도우인'), 'dy', '도우인');
+      }
+      function renderChips() {
+        if (bn.months.length <= 1) { $('bnProg').style.display = 'none'; return; }
+        $('bnProg').style.display = '';
+        $('bnChips').innerHTML = bn.months.map((m, i) => {
+          const cls = i < bn.curIdx ? 'done' : (i === bn.curIdx ? 'now' : '');
+          return '<span class="bchip ' + cls + '">' + m + '</span>';
+        }).join('');
+        const pct = bn.n > 0 ? Math.round((bn.i / bn.n) * 100) : (bn.curIdx >= 0 ? Math.round(((bn.curIdx + 1) / bn.months.length) * 100) : 0);
+        $('bnFill').style.width = pct + '%';
+      }
+      function setBannerIdle() {
+        const rb = $('runbanner'); rb.className = 'idle';
+        $('bnHead').innerHTML = '<span style="color:var(--muted)">대기 중</span>';
+        $('bnSub').textContent = '';
+        $('bnProg').style.display = 'none';
+        $('bnCount').textContent = '';
+      }
+      function bannerLog(rawLine) {
+        // 타임스탬프 접두어 제거: "[HH:MM:SS] 본문"
+        const line = String(rawLine || '').replace(/^\[\d{2}:\d{2}:\d{2}\]\s*/, '').replace(/^\[[^\]]*\]\s*/, function (m) { return /\d{1,2}:\d{2}/.test(m) ? '' : m; });
+        const rb = $('runbanner');
+
+        let mm;
+        if (/^===\s*실행 시작/.test(line)) {
+          bn.months = []; bn.curIdx = -1; bn.mode = ''; bn.hosp = ''; bn.hospN = 0; bn.updated = 0; bn.done = false; bn.i = 0; bn.n = 0;
+          rb.className = ''; $('bnHead').textContent = '실행 준비 중…'; $('bnSub').textContent = '';
+          $('bnProg').style.display = 'none'; $('bnCount').innerHTML = '<b>0</b><br>갱신';
+          return;
+        }
+        if ((mm = line.match(/^▶ 대상 사이트:\s*(.+)$/))) { bn.sites = mm[1].trim(); renderSites('bnSites', bn.sites); return; }
+        if ((mm = line.match(/^▶ 처리 계획\(([^)]*)\):\s*\[(.*)\]\s*$/))) {
+          bn.mode = mm[1].trim();
+          bn.months = mm[2].split(',').map((x) => x.trim()).filter(Boolean);
+          bn.curIdx = -1; bn.i = 0; bn.n = bn.months.length;
+          if (bn.months.length === 1) { bn.curIdx = 0; updateHead(); }
+          renderChips();
+          return;
+        }
+        if ((mm = line.match(/^▶ 진행 월:\s*(.+?)\s*\((\d+)\/(\d+)\)/))) {
+          const idx = bn.months.indexOf(mm[1]);
+          bn.curIdx = idx >= 0 ? idx : bn.curIdx;
+          bn.i = parseInt(mm[2], 10); bn.n = parseInt(mm[3], 10);
+          bn.hospN = 0; bn.hosp = '';
+          updateHead(); renderChips();
+          return;
+        }
+        if ((mm = line.match(/^▶\s*(.+?)\s*처리 시작$/))) { bn.hosp = mm[1].trim(); bn.hospN++; updateHead(); return; }
+        if (/^\s*\[갱신\]/.test(line)) { bn.updated++; $('bnCount').innerHTML = '<b>' + bn.updated + '</b><br>갱신'; return; }
+        if (/^===\s*완료/.test(line) || /완료\.$/.test(line)) { setBannerDone(); return; }
+      }
+      function updateHead() {
+        const rb = $('runbanner');
+        if (rb.className === 'idle' || rb.className === 'done') return;
+        const month = bn.curIdx >= 0 && bn.months[bn.curIdx] ? bn.months[bn.curIdx] : (bn.months[0] || '');
+        const tag = bn.mode ? '<span class="bmodetag">' + bn.mode + '</span>' : '';
+        $('bnHead').innerHTML = (month ? '지금 <span class="bmonth">' + month + '</span> 수집 중 ' : '수집 중 ') + tag;
+        let sub = '';
+        if (bn.months.length > 1 && bn.n) sub = '기간 중 ' + bn.i + ' / ' + bn.n + '번째 달';
+        if (bn.hosp) sub += (sub ? ' · ' : '') + '병원 ' + bn.hospN + '곳째 · ' + bn.hosp;
+        $('bnSub').textContent = sub;
+      }
+      function setBannerDone() {
+        if (bn.done) return; bn.done = true;
+        const rb = $('runbanner'); rb.className = 'done';
+        const label = bn.months.length > 1 ? (bn.months[0] + '~' + bn.months[bn.months.length - 1]) : (bn.months[0] || '');
+        const tag = bn.mode ? '<span class="bmodetag">' + bn.mode + '</span>' : '';
+        $('bnHead').innerHTML = (label ? '<span class="bmonth">' + label + '</span> 수집 완료 ' : '수집 완료 ') + tag;
+        $('bnProg').style.display = 'none';
+        $('bnCount').innerHTML = '<b>완료</b>';
+      }
+
+      window.api.onLog(bannerLog);
+      window.api.onRunState((state) => { if (!(state && state.running) && !bn.done) setBannerIdle(); });
+      window.api.onRunSummary((s) => {
+        // 최종 정확한 셀 수로 갱신 카운트 교체
+        if (typeof s.updatedCells === 'number') { bn.updated = s.updatedCells; }
+        setBannerDone();
+      });
+      setBannerIdle();
 
       window.api.onLog(appendLog);
       window.api.onRunState((state) => {

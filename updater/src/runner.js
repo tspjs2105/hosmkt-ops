@@ -145,43 +145,52 @@ async function run({ config, log, resume = false, journal = null, control = null
   // 2. Sheets 클라이언트
   const { sheets } = S.makeSheetsClient(config.serviceKeyPath);
 
-  // 3. 마스터 병원 목록 — 'all'(전체 탭)이면 모든 탭을 순서대로 훑어 병원을 모은다
-  // (시트 ID로 중복 제거: 같은 병원이 여러 달 탭에 있어도 1회만 — 병원 시트의 모든 탭을 어차피 순회).
-  // 아니면 설정 탭('auto'/빈값 = 현재 월 탭) 하나만 읽는다.
-  const allMasterTabs = config.masterTab === 'all';
-  const monthTab = allMasterTabs
-    ? 'all'
-    : (config.masterTab && config.masterTab !== 'auto' ? config.masterTab : S.currentMonthTabName());
-  let hospitals;
-  if (allMasterTabs) {
-    emit('마스터 시트 전체 탭에서 병원 목록 읽는 중...');
-    const masterTabs = await S.getSheetTabs(sheets, config.masterSheetId);
-    hospitals = [];
-    const seenSheets = new Set();
-    for (const t of masterTabs) {
+  // 3. 처리 계획 수립 — 대상 탭 설정을 월 순서 그룹으로 변환.
+  //   전체/기간: 마스터의 월 탭을 오름차순으로, 각 월의 병원 명단을 읽어 '월 그룹'을 만든다.
+  //   같은 병원이 여러 달에 겹치면 처음 나온 달에만 배정(시트 ID 기준 전역 중복 제거) —
+  //   병원 시트는 어차피 모든 탭을 순회하므로 한 번 처리로 그 병원의 전체 월 데이터가 갱신된다.
+  //   자동/지정: 단일 월 그룹 하나.
+  // 연·월 탭 판정을 위해 마스터 전체 탭 목록을 읽는다(자동/전체/기간 모두 필요; 지정 모드도 무해).
+  const scopeAllTabs = await S.getSheetTabs(sheets, config.masterSheetId);
+  const scope = S.resolveScope(config, scopeAllTabs);
+  const siteLabel = [managedXhs ? '샤오홍슈' : null, managedDouyin ? '도우인' : null].filter(Boolean).join(' + ') || '(없음)';
+  emit(`▶ 대상 사이트: ${siteLabel}`);
+
+  const hospitalGroups = []; // [{ month, hospitals: [...] }]
+  const seenSheets = new Set();
+  if (scope.mode === 'all' || scope.mode === 'range') {
+    if (!scope.months.length) {
+      emit(`⚠ ${scope.modeLabel}: 처리할 월 탭이 없습니다. 마스터 시트에 'N월' 형식 탭이 있는지 확인하세요.`);
+    }
+    for (const mTab of scope.months) {
       let list;
       try {
-        list = await S.getMasterHospitals(sheets, config.masterSheetId, t);
+        list = await S.getMasterHospitals(sheets, config.masterSheetId, mTab);
       } catch (err) {
-        emit(`  [마스터 탭 스킵] '${t}' — ${err && err.message ? err.message : err}`);
+        emit(`  [마스터 탭 스킵] '${mTab}' — ${err && err.message ? err.message : err}`);
         continue;
       }
-      if (!list.length) continue; // 병원 목록 헤더가 없는 탭(설정/통계 등)은 조용히 패스
-      let added = 0;
+      const fresh = [];
       for (const h of list) {
         const key = S.extractSheetId(h.url) || `${h.name}\u0000${h.url}`;
         if (seenSheets.has(key)) continue;
         seenSheets.add(key);
-        hospitals.push(h);
-        added++;
+        fresh.push(h);
       }
-      emit(`  · '${t}' 탭: 병원 ${list.length}곳${added < list.length ? ` (중복 제외 신규 ${added})` : ''}`);
+      hospitalGroups.push({ month: mTab, hospitals: fresh });
+      emit(`  · '${mTab}' 탭: 병원 ${list.length}곳${fresh.length < list.length ? ` (중복 제외 신규 ${fresh.length})` : ''}`);
     }
   } else {
-    emit(`마스터 시트 '${monthTab}' 탭에서 병원 목록 읽는 중...`);
-    hospitals = await S.getMasterHospitals(sheets, config.masterSheetId, monthTab);
+    const mTab = scope.months[0];
+    emit(`마스터 시트 '${mTab}' 탭에서 병원 목록 읽는 중...`);
+    const list = await S.getMasterHospitals(sheets, config.masterSheetId, mTab);
+    hospitalGroups.push({ month: mTab, hospitals: list });
   }
-  emit(`병원 ${hospitals.length}곳 발견.`);
+  // 처리 계획을 배너용으로 emit(월 칩·모드 태그 파싱용). 대괄호 안 콤마 구분.
+  const planMonths = hospitalGroups.map((g) => g.month);
+  emit(`▶ 처리 계획(${scope.modeLabel}): [${planMonths.join(', ')}]`);
+  const totalHosp = hospitalGroups.reduce((n, g) => n + g.hospitals.length, 0);
+  emit(`병원 ${totalHosp}곳 발견.`);
 
   const managed = { xhs: managedXhs, douyin: managedDouyin };
   // 수집 창 홀더. 관리 중인 사이트만 창을 생성하고 runner가 소유한다(finally에서 정리).
@@ -261,7 +270,7 @@ async function run({ config, log, resume = false, journal = null, control = null
   const existing = resume && journal ? journal.loadProgress() : null;
   const progress = {
     date: today,
-    tab: monthTab,
+    tab: S.scopeKey(config), // 이어하기 저널 스코프 키(대상 탭 설정·월 전환 시 달라짐)
     startedAt: (existing && existing.startedAt) || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     completed: existing && Array.isArray(existing.completed) ? [...existing.completed] : [],
@@ -313,40 +322,45 @@ async function run({ config, log, resume = false, journal = null, control = null
       summary.retryRows = retryList.slice();
       await finalSweep({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
     } else {
-    for (const hosp of hospitals) {
-      await gate(control); // 병원 시작 전 일시정지/정지 확인
-      if (Array.isArray(only) && only.length && !only.includes(hosp.name)) {
-        emit(`[선택 제외] ${hosp.name}`);
-        continue;
-      }
-      if (resume && done.has(hosp.name)) {
-        emit(`[이어하기 스킵] ${hosp.name}`);
-        summary.resumedSkip++;
-        continue;
-      }
-      if (hosp.note) {
-        emit(`[스킵] ${hosp.name} — 비고: ${hosp.note}`);
-        summary.skipped++;
-        markDone(journal, progress, done, hosp.name);
-        continue;
-      }
-      summary.hospitals++;
-      try {
-        await processHospital({ sheets, wins, hosp, today, emit, summary, control, managed, authorCache, onlyTabs, notify });
-        // 성공한 병원만 완료로 기록 — 실패 병원을 완료 처리하면
-        // 일시 오류(네트워크/권한)가 그날 내내 이어하기 스킵으로 굳어진다.
-        markDone(journal, progress, done, hosp.name);
-        // (자동 재시도 없음 — 튕김은 processRow에서 신원 교체 1회로 즉시 판정: 복구/삭제/보류)
-      } catch (err) {
-        if (isFatal(err)) throw err;
-        const msg = err && err.message ? err.message : String(err);
-        if (err && err.code === 403) {
-          const { clientEmail } = S.makeSheetsClient(config.serviceKeyPath);
-          emit(`[스킵] ${hosp.name} — 편집자 공유 필요: ${clientEmail}`);
-        } else {
-          emit(`[오류] ${hosp.name} — ${msg}`);
+    let monthIdx = 0;
+    for (const grp of hospitalGroups) {
+      await gate(control);
+      monthIdx++;
+      if (grp.month) emit(`▶ 진행 월: ${grp.month} (${monthIdx}/${hospitalGroups.length})`);
+      for (const hosp of grp.hospitals) {
+        await gate(control); // 병원 시작 전 일시정지/정지 확인
+        if (Array.isArray(only) && only.length && !only.includes(hosp.name)) {
+          emit(`[선택 제외] ${hosp.name}`);
+          continue;
         }
-        summary.errors.push(`${hosp.name}: ${msg}`);
+        if (resume && done.has(hosp.name)) {
+          emit(`[이어하기 스킵] ${hosp.name}`);
+          summary.resumedSkip++;
+          continue;
+        }
+        if (hosp.note) {
+          emit(`[스킵] ${hosp.name} — 비고: ${hosp.note}`);
+          summary.skipped++;
+          markDone(journal, progress, done, hosp.name);
+          continue;
+        }
+        summary.hospitals++;
+        try {
+          await processHospital({ sheets, wins, hosp, today, emit, summary, control, managed, authorCache, onlyTabs, notify });
+          // 성공한 병원만 완료로 기록 — 실패 병원을 완료 처리하면
+          // 일시 오류(네트워크/권한)가 그날 내내 이어하기 스킵으로 굳어진다.
+          markDone(journal, progress, done, hosp.name);
+        } catch (err) {
+          if (isFatal(err)) throw err;
+          const msg = err && err.message ? err.message : String(err);
+          if (err && err.code === 403) {
+            const { clientEmail } = S.makeSheetsClient(config.serviceKeyPath);
+            emit(`[스킵] ${hosp.name} — 편집자 공유 필요: ${clientEmail}`);
+          } else {
+            emit(`[오류] ${hosp.name} — ${msg}`);
+          }
+          summary.errors.push(`${hosp.name}: ${msg}`);
+        }
       }
     }
     // (자동 최종 스윕 없음 — 규칙 C: 튕김은 행 단위로 즉시 판정. 재시도 큐 미사용)
