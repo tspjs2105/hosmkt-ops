@@ -42,6 +42,9 @@ const DEFAULTS = {
   // 맥: 개발용 하드코딩 경로. 윈도우: 빈 값 → 사용자가 UI 파일선택으로 지정.
   serviceKeyPath: process.platform === 'darwin' ? '/Users/user/Workspace/HosMKT/hosmkt-updater/hosmkt-service.json' : '',
   showBrowser: true,
+  // 1.9.9: 차단 회피 페이싱 구간 — 'fast'(1.5~3.5s) | 'normal'(3~6s, 기본) | 'slow'(5~10s) | 'veryslow'(8~15s).
+  //  값 상세는 collector.js PACING_PROFILES. 자주 차단되면 한 단계 느리게.
+  pacingProfile: 'normal',
   runMode: 'full', // 실행 스코프: 'full'(전체) | 'incompleteRecheck'(미완+삭제재검) | 'incomplete'(미완성만) | 'deletedRecheck'(삭제 전수 재검)
   loginSites: [], // 관리 대상 사이트(키명은 저장 파일 호환 위해 유지). 비어 있으면 수집할 대상이 없음.
 };

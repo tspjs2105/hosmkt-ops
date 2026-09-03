@@ -305,6 +305,15 @@
               </select>
             </div>
             <div class="row">
+              <label class="lbl" for="pacingProfile">수집 속도</label>
+              <select id="pacingProfile" style="flex:0 0 auto; min-width:auto" title="느릴수록 샤오홍슈 차단(위험제어) 확률이 낮아집니다. 자주 차단되면 한 단계 느리게 두세요.">
+                <option value="fast">빠름 (0.4~1.8배 · 종전 기본)</option>
+                <option value="normal">보통 (권장)</option>
+                <option value="slow">느림 (차단 잦을 때)</option>
+                <option value="veryslow">매우 느림 (밤 전용)</option>
+              </select>
+            </div>
+            <div class="row">
               <label class="lbl" for="masterSel">마스터 시트</label>
               <select id="masterSel" style="min-width:180px"></select>
               <button id="loadTabs">탭 불러오기</button>
@@ -491,6 +500,7 @@
         $('scheduleEnabled').checked = !!cfg.scheduleEnabled;
         $('showBrowser').checked = !!cfg.showBrowser;
         $('runMode').value = cfg.runMode || 'full';
+        $('pacingProfile').value = cfg.pacingProfile || 'normal';
         renderMasters(cfg);
         savedTab = cfg.masterTab || '';
         lastCfg = cfg;
@@ -542,6 +552,9 @@
       );
       $('scheduleEnabled').addEventListener('change', (e) =>
         window.api.saveConfig({ scheduleEnabled: e.target.checked })
+      );
+      $('pacingProfile').addEventListener('change', (e) =>
+        window.api.saveConfig({ pacingProfile: e.target.value })
       );
       $('runMode').addEventListener('change', (e) =>
         window.api.saveConfig({ runMode: e.target.value })

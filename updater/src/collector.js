@@ -60,18 +60,26 @@ function sleep(ms) {
 
 // ---------- 차단(위험제어) 회피: 사람스러운 랜덤 페이싱 ----------
 // 고정 간격은 봇 신호. 게시물 사이 지연을 넓게 흔들고, 주기적으로 긴 휴식을 넣는다.
-// ponytail: 값은 경험적 튜닝 노브 — 여전히 차단되면 범위를 더 키운다.
-// 중간 프로필(2026-07-17): 보수값(4~11s/12개마다 25~55s) 대비 ~절반 시간.
-// 튕김은 이제 runner의 적응형 백오프(쿨다운+재워밍업)가 처리하므로 페이싱은 완화.
-// 페이싱 중간값(2026-07-18 재조정): 완화(0.7~1.8s)는 세션 throttle을 앞당겨 rotation
-// 폭주(20분 34회)→IP 신규세션 압력→새 세션도 튕김 악순환을 일으켰다(실측). rotation(≈15s)이
-// 절약한 페이싱(≈2s)보다 훨씬 비싸므로 예방적 페이싱을 되살린다. rotation은 대체가 아닌 fallback.
-// 원래 medium(2~5s)보다는 약간 빠른 중간값.
-const HUMAN_MIN_MS = 1500;
-const HUMAN_MAX_MS = 3500;
-const LONG_BREAK_EVERY = 25; // 게시물 N개마다
-const LONG_BREAK_MIN_MS = 10000;
-const LONG_BREAK_MAX_MS = 18000;
+// 1.9.9: 페이싱을 UI에서 4단계(빠름/보통/느림/매우느림) 선택 — config.pacingProfile.
+//  · 값은 경험적 튜닝 노브. 여전히 차단되면 한 단계 더 느리게 고른다.
+//  · 페이싱은 게시물 간 지연 + 긴 휴식만 제어한다. 신원 rotation(runner)은 별개로 둔다 —
+//    과도한 rotation은 오히려 새 세션 압력을 키워 역효과(실측, 2026-07-18)이므로 페이싱으로만 조절.
+//  · '빠름'은 종전 기본값(1.5~3.5s / 25개마다 10~18s)을 그대로 보존.
+const PACING_PROFILES = {
+  fast:     { label: '빠름',     humanMin: 1500, humanMax: 3500,  breakEvery: 25, breakMin: 10000, breakMax: 18000 },
+  normal:   { label: '보통',     humanMin: 3000, humanMax: 6000,  breakEvery: 20, breakMin: 20000, breakMax: 40000 },
+  slow:     { label: '느림',     humanMin: 5000, humanMax: 10000, breakEvery: 15, breakMin: 40000, breakMax: 70000 },
+  veryslow: { label: '매우 느림', humanMin: 8000, humanMax: 15000, breakEvery: 12, breakMin: 60000, breakMax: 120000 },
+};
+const DEFAULT_PACING = 'normal';
+// 현재 페이싱(가변). setPacing으로 교체 — humanSleep/longBreak/LONG_BREAK_EVERY가 이 객체를 읽는다.
+const PACE = { ...PACING_PROFILES[DEFAULT_PACING], profile: DEFAULT_PACING };
+// 실행 시작 시 runner가 config.pacingProfile로 호출. 알 수 없는 값이면 기본(normal)으로 폴백.
+function setPacing(name) {
+  const key = Object.prototype.hasOwnProperty.call(PACING_PROFILES, name) ? name : DEFAULT_PACING;
+  Object.assign(PACE, PACING_PROFILES[key], { profile: key });
+  return key;
+}
 const XHS_RECYCLE_EVERY = 15; // 게스트 xhs N게시물마다 수집창 재생성(렌더러 힙 누수 상한)
 const XHS_ROTATE_EVERY = 60; // N게시물마다 게스트 신원(쿠키+UA) 통째 교체 — 소프트 per-게스트 한도 예방 리셋
 const DOUYIN_RECYCLE_EVERY = 8; // 도우인 영상 페이지는 더 무거워 더 자주 재생성
@@ -80,10 +88,10 @@ function rand(min, max) {
   return Math.floor(min + Math.random() * (max - min));
 }
 function humanSleep() {
-  return sleep(rand(HUMAN_MIN_MS, HUMAN_MAX_MS));
+  return sleep(rand(PACE.humanMin, PACE.humanMax));
 }
 function longBreak() {
-  return sleep(rand(LONG_BREAK_MIN_MS, LONG_BREAK_MAX_MS));
+  return sleep(rand(PACE.breakMin, PACE.breakMax));
 }
 
 // 렌더러 스크립트 실행. 반드시 이 헬퍼를 쓴다 — 생 executeJavaScript는 렌더러가 먹통이거나
@@ -586,7 +594,9 @@ module.exports = {
   warmupXhs,
   canaryAlive,
   rand,
-  LONG_BREAK_EVERY,
+  setPacing,
+  PACING_PROFILES,
+  PACE,
   XHS_RECYCLE_EVERY,
   XHS_ROTATE_EVERY,
   DOUYIN_RECYCLE_EVERY,
@@ -612,6 +622,10 @@ module.exports = {
   collectXhsAuthorProfile,
   collectDouyinAuthorProfile,
 };
+
+// LONG_BREAK_EVERY: 페이싱 프로필에 따라 바뀌므로 값이 아닌 getter로 노출한다.
+// (runner가 매 방문 C.LONG_BREAK_EVERY를 읽어 긴 휴식 주기를 판단 — 실행 중 프로필 값 반영)
+Object.defineProperty(module.exports, 'LONG_BREAK_EVERY', { enumerable: true, get: () => PACE.breakEvery });
 
 // ---------- 셀프테스트 ----------
 if (require.main === module) {
@@ -672,6 +686,20 @@ if (require.main === module) {
   assert.strictEqual(normalizeXhsUrl(null), '');
   
   assert.strictEqual(postId('https://www.xiaohongshu.com/explore/64abc?x=1'), '64abc');
+
+  // 1.9.9 페이싱 프로필: setPacing이 PACE와 LONG_BREAK_EVERY getter를 함께 바꾼다
+  assert.strictEqual(module.exports.LONG_BREAK_EVERY, 20, '기본 normal → 20개마다');
+  assert.strictEqual(setPacing('veryslow'), 'veryslow');
+  assert.strictEqual(PACE.humanMin, 8000);
+  assert.strictEqual(PACE.humanMax, 15000);
+  assert.strictEqual(module.exports.LONG_BREAK_EVERY, 12, 'veryslow 반영');
+  assert.strictEqual(setPacing('fast'), 'fast');
+  assert.strictEqual(PACE.humanMin, 1500);
+  assert.strictEqual(module.exports.LONG_BREAK_EVERY, 25, 'fast는 종전 기본값 보존');
+  assert.strictEqual(setPacing('없는값'), 'normal', '알 수 없는 프로필 → normal 폴백');
+  assert.strictEqual(PACE.humanMin, 3000);
+  assert.ok(PACE.humanMax > PACE.humanMin, 'max>min');
+  setPacing('normal'); // 셀프테스트 후 기본 복구
 
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore' }), true);
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore?source=404' }), true);

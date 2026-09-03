@@ -138,6 +138,11 @@ async function run({ config, log, resume = false, journal = null, control = null
   const managedXhs = sites.some((s) => s && s.partition === 'persist:xhs');
   const managedDouyin = sites.some((s) => s && s.partition === 'persist:douyin');
 
+  // 1.9.9: 차단 회피 페이싱 구간 적용(config.pacingProfile) — 실행 시작 시 1회.
+  const paceKey = C.setPacing(config.pacingProfile);
+  const paceProf = C.PACING_PROFILES[paceKey];
+  emit(`▶ 페이싱: ${paceProf.label} (게시물 간 ${paceProf.humanMin / 1000}~${paceProf.humanMax / 1000}s · ${paceProf.breakEvery}개마다 ${paceProf.breakMin / 1000}~${paceProf.breakMax / 1000}s 휴식)`);
+
   // 게스트 모드가 유일 경로: 로그인 없이 공개 수치(좋아요/저장/댓글/팔로워)를 수집한다.
   // 워밍업으로 익명 쿠키를 확보하고, 튕김(세션 스로틀)은 반응형 신원 교체로 즉시 복구한다.
   emit('게스트 모드로 공개 수치 수집(로그인 불필요).');
