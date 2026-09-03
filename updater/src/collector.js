@@ -212,6 +212,19 @@ function normalizeDouyinUrl(url) {
   }
 }
 
+// 1.9.5: 도우인 게시물 ID 추출 — /note/<id>·/video/<id>·modal_id.
+// v.douyin.com 단축 링크는 최종 ID를 알 수 없으므로 null(리다이렉트 검증 생략).
+function douyinPostId(url) {
+  try {
+    const u = new URL(url);
+    const m = u.pathname.match(/\/(?:note|video)\/(\d+)/);
+    if (m) return m[1];
+    const mid = u.searchParams.get('modal_id');
+    if (mid && /^\d+$/.test(mid)) return mid;
+  } catch (e) { /* 무시 */ }
+  return null;
+}
+
 // rednote.com은 샤오홍슈 해외 도메인 — 같은 백엔드·같은 게시물 ID·같은 xsec_token(실측 확인:
 // 동일 토큰으로 양쪽 도메인에서 interactInfo 수치·작성자가 완전히 일치).
 // 워밍업·레퍼러·카나리·모바일 삭제판정이 모두 xiaohongshu.com 기준이므로 여기서 도메인을 통일해
@@ -372,13 +385,26 @@ function toHttps(href) {
 
 // 도우인 단일 게시물 수집. 반환:
 //  { kind:'ok', like, save, cmt }
+//  { kind:'redirected', finalUrl }  — 요청한 게시물이 아닌 페이지로 이동됨(삭제 추정). 수치 신뢰 불가.
 //  { kind:'unknown' }
 // 도우인은 삭제/live 판정이 신뢰 불가라 절대 'dead' 반환 안 함(삭제날짜 오기입 방지).
 async function collectDouyinPost(win, url) {
   await loadWithTimeout(win, 'about:blank'); // 이전 페이지 잔존 오염 차단(타임아웃 필수: 먹통 렌더러 프리즈 방지)
-  await loadWithTimeout(win, normalizeDouyinUrl(url)); // self URL → /video/<modal_id> (게스트 접근용)
+  const target = normalizeDouyinUrl(url);
+  const expectId = douyinPostId(target);
+  await loadWithTimeout(win, target); // self URL → /video/<modal_id> (게스트 접근용)
   for (let i = 0; i < DOUYIN_POLL_MAX; i++) {
     await sleep(DOUYIN_POLL_INTERVAL_MS);
+    // 1.9.5: 삭제된 게시물은 도우인이 추천 피드(/jingxuan?modal_id=<남의 영상>)로 리다이렉트하고,
+    // 거기서 남의 영상 digg가 잡혀 허위 수치가 기입되던 문제(실측 확인). 현재 URL에 요청한
+    // 게시물 ID가 없으면 남의 페이지 — 수치를 읽지 않고 redirected로 반환한다.
+    if (expectId) {
+      let href = '';
+      try { href = win.webContents.getURL() || ''; } catch (e) { /* 무시 */ }
+      if (href && href.indexOf('about:blank') === -1 && href.indexOf(expectId) === -1) {
+        return { kind: 'redirected', finalUrl: href };
+      }
+    }
     let res = null;
     try {
       res = await execJs(win, DOUYIN_EXTRACT_SCRIPT);
@@ -386,6 +412,14 @@ async function collectDouyinPost(win, url) {
       continue;
     }
     if (res && res.present) {
+      // 최종 방어: 수치를 읽은 시점에도 반드시 요청한 게시물 페이지여야 한다.
+      if (expectId) {
+        let href2 = '';
+        try { href2 = win.webContents.getURL() || ''; } catch (e) { /* 무시 */ }
+        if (href2 && href2.indexOf(expectId) === -1) {
+          return { kind: 'redirected', finalUrl: href2 };
+        }
+      }
       // 게시물 페이지에서 작성자 기본정보도 함께 추출(프로필 방문 불필요).
       let author = null;
       try {
@@ -562,6 +596,7 @@ module.exports = {
   douyinPuzzlePresent,
   classifyUrl,
   normalizeDouyinUrl,
+  douyinPostId,
   normalizeXhsUrl,
   postId,
   isDeadNoinfo,
@@ -595,6 +630,13 @@ if (require.main === module) {
   assert.strictEqual(classifyUrl('https://xhslink.com/o/abc'), 'xhs');
   assert.strictEqual(classifyUrl('https://www.xiaohongshu.com/explore/64abc'), 'xhs');
   assert.strictEqual(classifyUrl('https://blog.naver.com/x'), 'other');
+
+  // douyinPostId: note/video/modal_id에서 ID 추출, 단축링크는 null
+  assert.strictEqual(douyinPostId('https://www.douyin.com/note/7669771935747790278'), '7669771935747790278');
+  assert.strictEqual(douyinPostId('https://www.douyin.com/video/7649290952070478543'), '7649290952070478543');
+  assert.strictEqual(douyinPostId('https://www.douyin.com/user/self?modal_id=764943&showTab=post'), '764943');
+  assert.strictEqual(douyinPostId('https://v.douyin.com/iAbCdEf/'), null);
+  assert.strictEqual(douyinPostId('not a url'), null);
 
   // normalizeDouyinUrl: self+modal_id → /video/<id>, 표준은 그대로
   assert.strictEqual(

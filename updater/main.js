@@ -272,7 +272,8 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     const douyinTag = summary.douyinBlocked ? ' · 도우인 차단' : '';
     const offTag = summary.offTarget > 0 ? ` · 대상외 ${summary.offTarget}` : '';
     const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
-    const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows}${undelTag} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${douyinTag}`;
+    const dyTag = summary.dyRedirects > 0 ? ` · 도우인 의심삭제 ${summary.dyRedirects}` : '';
+    const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows}${undelTag} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${douyinTag}${dyTag}`;
     const errTag = summary.errors.length ? ` (오류 ${summary.errors.length}건)` : '';
     notify('HosMKT 갱신 완료' + resumeTag + stopTag + errTag, body);
     sendLog(`=== 완료: ${body} ===`);

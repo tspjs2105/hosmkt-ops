@@ -690,6 +690,16 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     }
   }
 
+  // 1.9.5: 도우인 리다이렉트 = 요청한 게시물이 아닌 페이지(추천 피드 등)로 이동됨.
+  // 삭제된 게시물의 새 동작(실측: /note/<id> → /jingxuan?modal_id=<남의 영상>)으로, 이전에는
+  // 이 상태에서 남의 영상 수치가 기입되는 허위 데이터 사고가 났다. 수치는 절대 기록하지 않고,
+  // 도우인 삭제판정 불신 정책에 따라 삭제날짜도 찍지 않는다(로그로만 의심 표시). 차단 아님.
+  if (isDy && result.kind === 'redirected') {
+    summary.dyRedirects = (summary.dyRedirects || 0) + 1;
+    emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인이 다른 페이지로 이동(게시물 소실 추정) — 수치 기록 안 함`);
+    return;
+  }
+
   // 도우인 수집 실패: 봇 퍼즐 벽인지 확인. 퍼즐이면 사용자 해결을 최대 1분 기다렸다가 같은 URL 1회 재수집.
   // 여전히 실패하거나 타임아웃이면 도우인 차단으로 표시하고 차단 스탬프. 퍼즐 아닌 실패는 그냥 차단 스탬프.
   if (isDy && result.kind !== 'ok') {
