@@ -90,10 +90,11 @@ function hms(d = new Date()) {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 920,
+    // 1.9.1: 2단 레이아웃(설정 왼쪽 / 로그 오른쪽) 기본 크기. 760px 미만으로 줄이면 세로 배치로 전환.
+    width: 1380,
     height: 900,
     minWidth: 760,
-    minHeight: 700,
+    minHeight: 640,
     title: 'HosMKT 수치 갱신기',
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   });

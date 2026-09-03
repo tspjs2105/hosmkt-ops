@@ -39,6 +39,22 @@
         min-height: 0;
       }
 
+      /* ── 1.9.1: 2단 레이아웃 — 왼쪽 설정(자체 스크롤), 오른쪽 진행+로그(로그가 남은 높이 전부) ── */
+      .cols { display: flex; gap: 16px; flex: 1; min-height: 0; align-items: stretch; }
+      .col-left {
+        flex: 0 0 500px; max-width: 500px; min-width: 0;
+        overflow-y: auto; min-height: 0;
+        padding-right: 2px; /* 스크롤바와 카드 사이 여백 */
+      }
+      .col-right { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+      /* 좁은 창에서는 기존처럼 세로 배치(설정 위, 로그 아래) */
+      @media (max-width: 1023px) {
+        .cols { flex-direction: column; }
+        .col-left { flex: none; max-width: none; overflow: visible; padding-right: 0; }
+        .col-right { min-height: 320px; }
+        #log { min-height: 200px; }
+      }
+
       /* 상단 바 */
       .topbar {
         display: flex;
@@ -262,6 +278,8 @@
         </div>
       </div>
 
+      <div class="cols">
+      <div class="col-left">
       <div class="tabbar">
         <button id="tabBtnSettings" class="active" data-tab="settings">설정</button>
         <button id="tabBtnLogin" data-tab="login">관리 사이트</button>
@@ -372,7 +390,9 @@
           </div>
         </section>
       </div>
+      </div><!-- /.col-left -->
 
+      <div class="col-right">
       <!-- 진행 상태 배너 -->
       <section id="runbanner" class="idle">
         <span class="bdot"></span>
@@ -410,6 +430,8 @@
         <div id="errorPanel" style="display:none"></div>
         <div id="log"></div>
       </section>
+      </div><!-- /.col-right -->
+      </div><!-- /.cols -->
     </main>
 
     <script>
