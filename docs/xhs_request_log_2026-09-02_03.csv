@@ -1,0 +1,61 @@
+seq,time_kst,tab,row,path_form,xsec_source,result,note
+1..28,14:00-14:10,1.KOS,21-49,mixed,mixed,OK/404,"28건 연속 무차단 (성공14 + 404삭제14)"
+29,15:40,2.기업계정,17,explore,app_share,BLOCK,website-login/error
+30,15:41,2.기업계정,18,explore,app_share,OK,
+31,15:42,2.기업계정,19,explore,app_share,OK,
+32,15:43,2.기업계정,20,explore,app_share,OK,
+33,15:44,2.기업계정,21,explore,app_share,OK,
+34,15:45,2.기업계정,17,explore,app_share,OK,재시도 성공
+35,15:45,4.KOL,6,discovery/item,pc_share,OK,
+36,15:46,4.KOL,10,explore,pc_search,BLOCK,login?redirectPath
+37,15:46,4.KOL,16,explore,app_share,BLOCK,login?redirectPath
+38,15:46,4.KOL,17,explore,app_share,BLOCK,login?redirectPath
+39,15:59,probe,KOL16,explore,app_share,BLOCK,차단 13분 경과 미해제
+40,16:06,probe,KOL16,explore,app_share,BLOCK,차단 20분 경과 미해제
+41,16:07,probe,KOC17,discovery/item,pc_share,BLOCK,URL형태 변경해도 동일 차단
+42,16:16,probe,KOL16,explore,app_share,BLOCK,차단 30분 경과 미해제
+43,17:13,probe,KOL16,explore,app_share,BLOCK,차단 87분 경과 미해제
+44,17:20,수동테스트,-,explore,app_share,OK,"사용자 크롬 시크릿창에서 동일 링크 정상 표시 → 같은 IP·새 세션 = 세션(쿠키) 기반 차단 확정"
+45-67,17:25-17:40,내장브라우저,KOL6건+KOC17건,mixed,mixed,OK,"새 세션(Claude 내장 브라우저)으로 23건 연속 요청 → 차단 0건. 같은 IP·같은 시각. 세션 기반 차단 최종 확증"
+68,10:03,내장브라우저,온리프기업28,explore,pc_search,OK,"10/2/2 (미수집 신규)"
+69,10:03,내장브라우저,온리프기업29,user/profile,pc_user,OK,"7/0/1 user/profile 형식도 게스트 접근 가능"
+70,10:04,내장브라우저,온리프기업10,explore,pc_search,DELETED,"계정1 정지(8/30) 게시물 404"
+71,10:04,내장브라우저,온리프기업12,explore,pc_search,DELETED,계정1
+72,10:04,내장브라우저,온리프기업13,explore,pc_user,DELETED,계정1
+73,10:04,내장브라우저,온리프기업26,explore,pc_search,OK,"2/3/2 (계정2 정상 → 세션 정상 확인)"
+74,10:05,내장브라우저,온리프기업15,explore,pc_search,DELETED,계정1
+75,10:05,내장브라우저,온리프기업16,explore,pc_search,DELETED,계정1
+76,10:05,내장브라우저,온리프기업18,explore,pc_search,DELETED,계정1
+77,10:06,내장브라우저,온리프기업19,explore,pc_search,DELETED,계정1
+78,10:06,내장브라우저,온리프기업24,explore,pc_search,BLOCK,"내장브라우저 세션 누적 34건째(어제 23 + 오늘 11)에서 첫 차단. 어제 17:40 이후 ~16.5시간 경과했는데도 누적 카운트 유지"
+79,10:07,내장브라우저,온리프기업27,explore,pc_search,BLOCK,"연속 2건 차단 → 규칙대로 중단. 내장브라우저 세션 누적 35건. 새 세션도 ~30건에서 차단 재현 확정"
+80,10:08,probe(Chrome),온리프기업27,explore,pc_search,BLOCK,"Chrome 세션 차단 후 ~20시간 경과에도 미해제 → 시간 경과 대기는 해제 수단 아님(최소 20h+)"
+81-91,10:34-10:43,내장브라우저(douyin),온리프도우인5-15,douyin.com/video/<modal_id>,-,OK,"user/self 링크의 modal_id를 /video/ 형식으로 변환 → 게스트 접근 11/11 성공. 이미지 게시물은 /note/로 자동 리다이렉트되며 동일 셀렉터(data-e2e video-player-digg/feed-comment-icon/video-player-collect)로 추출. 첫 접속 1회는 jingxuan으로 튕김(재시도 성공). 숫자 없이 라벨(赞/抢首评/收藏)만 있으면 0"
+92,11:15,Chrome(쿠키삭제후),온리프기업27,explore,pc_search,OK,"★ 쿠키만 삭제 → 즉시 해제. 5/1/5. 이후 카운트는 초기화 세션 1건째부터"
+93,11:15,Chrome(초기화세션#2),온리프기업24,explore,pc_search,OK,5/1/3
+94,11:16,Chrome(초기화세션#3),온리프기업30,explore,pc_search,OK,2/0/1
+95,11:16,Chrome(초기화세션#4),온리프기업31,explore,pc_search,OK,2/0/0
+96,11:16,Chrome(초기화세션#5),온리프KOL12,explore,pc_search,OK,"137/18/49 (좋아요/댓글/저장)"
+97,11:16,Chrome(초기화세션#6),온리프KOL13,explore,pc_search,OK,232/0/64
+98,11:17,Chrome(초기화세션#7),온리프KOC25,explore,app_share,OK,19/4/8
+99,11:17,Chrome(초기화세션#8),온리프KOC26,explore,pc_search,OK,27/5/8
+100,11:17,Chrome(초기화세션#9),온리프KOC27,explore,app_share,OK,9/2/7
+101,11:17,Chrome(초기화세션#10),온리프KOC28,explore,app_share,OK,17/6/8
+102,11:17,Chrome(초기화세션#11),온리프KOC30,explore,pc_user,OK,4/1/2
+103,11:19,Chrome(초기화세션#12),온리프KOC11,rednote.com/explore→discovery/item,pc_search,OK,"13/0/7 rednote 도메인도 동일 구조"
+104-116,11:23-11:28,Chrome(초기화세션#13-29),벨리셀 KOL11/KOC9·25·30/기자단105·125·160~175/기업5,explore,mixed,OK 13·DELETED 2(105:explore?source=404 / 125:/404?source=note&errorCode=-510000),"173·175는 batch 타임아웃으로 2회 요청(카운트 포함). 105·125 삭제 확인 → 삭제날짜만 기입"
+117-119,11:28,Chrome(초기화세션#30-32),벨리셀기업6·7·8,explore,pc_search,OK,-
+120,11:29,Chrome(초기화세션#33),벨리셀기업9,explore,pc_user,OK,3/0/2
+121,11:29,Chrome(초기화세션#34),벨리셀기업10,explore,pc_user,BLOCK,"★ 쿠키 초기화 세션도 34건째에서 첫 차단. 원세션(~30)·내장브라우저(34)·초기화세션(34) 모두 동일 → 세션당 33건 한도 확정"
+122,11:29,Chrome(초기화세션#35),벨리셀기업11,explore,pc_user,BLOCK,"연속 2건 → 중단. 크롤러 권장: 25건마다 쿠키 초기화"
+123,13:36,Chrome(쿠키삭제#2 세션#1),파마스제주기자단57(6a86dcc0),discovery/item,pc_share,ACCOUNT_EXCEPTION,"website-login/error?error_code=300011 'Account exception' — 새 세션 첫 요청인데도 발생 → 세션 문제 아님"
+124,13:36,Chrome(#2),온리프기업27(카나리),explore,pc_search,OK,"5/1/5 세션 정상 확인"
+125,13:37,Chrome(#3),파마스제주기자단61(6a882641),discovery/item,pc_share,LOGIN_WALL,"/login 리다이렉트. 세션 정상 상태에서 발생 → 게시물 단위 로그인 요구"
+126,13:37,Chrome(#4),파마스제주기자단57 explore형식,explore,pc_share,DELETED,"/404?source=note&errorCode=-510001 — 같은 노트가 discovery/item 형식에선 300011, explore 형식에선 404"
+127,13:37,Chrome(#5),파마스제주기자단60(6a86dc66 이웃행),discovery/item,pc_share,OK,"1/0/1 정상"
+128,13:37,Chrome(#6),파마스제주기자단64(6a88262f 같은 계정),discovery/item,pc_share,LOGIN_WALL,-
+129,13:37,Chrome(#7),파마스제주기자단53(6a8572f0),discovery/item,pc_share,DELETED,"/404 errorCode=-510001"
+130,13:38,Chrome(#8),벨리셀기자단25(6a7c9cf9 같은 계정 49391315697 다른 글),explore,pc_user,OK,"2/1/2 정상 → 계정 단위가 아니라 게시물 단위 로그인 벽"
+131,13:38,Chrome(#9),파마스제주기자단61 explore형식,explore,pc_share,LOGIN_WALL,"URL 형식 무관"
+132,14:41,Chrome(#10),온리프기업27(카나리),explore,pc_search,ACCOUNT_EXCEPTION,"★ 요청 10건뿐인 세션에서 300011 'Account exception' — 13:36엔 정상이던 카나리. 크롤러가 13:12~14:39 세션 ~30개 생성(25건 주기 10회 + 튕김마다 신원교체 ~18회 + 클러스터 3회) 직후 → IP/기기 단위 위험제어 의심"
+133,14:42,내장브라우저(차단세션),온리프기업27,explore,pc_search,BLOCK,"/login 그대로 (세션 차단 상태 유지, 300011 아님)"

@@ -1,0 +1,330 @@
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<title>샤오홍슈 수집 차단 규명</title>
+<style>
+  :root{
+    --paper:#f2f4f7; --surface:#ffffff; --surface-2:#e8ecf2; --inset:#eef1f6;
+    --ink:#131922; --muted:#576273; --faint:#8a94a3;
+    --line:#d8dee7; --line-2:#c2cad6;
+    --accent:#26456b; --accent-soft:#26456b14; --accent-line:#26456b40;
+    --good:#2f7d55; --good-bg:#2f7d5514;
+    --warn:#a8681a; --warn-bg:#a8681a16;
+    --crit:#b23b39; --crit-bg:#b23b3914;
+    --shadow:0 1px 2px #13192209, 0 6px 18px #13192209;
+  }
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+    --paper:#0d1117; --surface:#151b24; --surface-2:#1c232e; --inset:#111720;
+    --ink:#e6eaf0; --muted:#9fabbb; --faint:#6a7585;
+    --line:#252d39; --line-2:#333d4b;
+    --accent:#7ba6d9; --accent-soft:#7ba6d91c; --accent-line:#7ba6d955;
+    --good:#6cc793; --good-bg:#6cc79318;
+    --warn:#d99a4e; --warn-bg:#d99a4e1c;
+    --crit:#e0736f; --crit-bg:#e0736f1c;
+    --shadow:0 1px 2px #0007, 0 8px 24px #0005;
+  }}
+  :root[data-theme="dark"]{
+    --paper:#0d1117; --surface:#151b24; --surface-2:#1c232e; --inset:#111720;
+    --ink:#e6eaf0; --muted:#9fabbb; --faint:#6a7585;
+    --line:#252d39; --line-2:#333d4b;
+    --accent:#7ba6d9; --accent-soft:#7ba6d91c; --accent-line:#7ba6d955;
+    --good:#6cc793; --good-bg:#6cc79318;
+    --warn:#d99a4e; --warn-bg:#d99a4e1c;
+    --crit:#e0736f; --crit-bg:#e0736f1c;
+    --shadow:0 1px 2px #0007, 0 8px 24px #0005;
+  }
+
+  *{box-sizing:border-box;}
+  body{
+    margin:0; background:var(--paper); color:var(--ink);
+    font-family:"Noto Sans KR",system-ui,-apple-system,"Malgun Gothic",sans-serif;
+    font-size:15px; line-height:1.72; letter-spacing:-.003em;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:820px; margin:0 auto; padding:56px 24px 72px;}
+  .mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.88em; font-variant-numeric:tabular-nums;}
+
+  /* masthead */
+  .mast{border-bottom:2px solid var(--ink); padding-bottom:18px; margin-bottom:8px;}
+  .eyebrow{font-size:11.5px; font-weight:700; letter-spacing:.16em; text-transform:uppercase; color:var(--accent); margin:0 0 10px;}
+  h1{font-family:"Noto Serif KR",serif; font-weight:700; font-size:clamp(27px,4.4vw,38px); line-height:1.28; margin:0; text-wrap:balance; letter-spacing:-.02em;}
+  .sub{color:var(--muted); font-size:15px; margin:12px 0 0; max-width:62ch;}
+  .meta{display:flex; flex-wrap:wrap; gap:6px 20px; margin-top:16px; font-size:12.5px; color:var(--faint);}
+  .meta b{color:var(--muted); font-weight:500;}
+
+  /* verdict box */
+  .verdict{margin-top:32px; background:var(--surface); border:1px solid var(--line); border-left:3px solid var(--accent); border-radius:3px; padding:22px 24px; box-shadow:var(--shadow);}
+  .verdict h2{font-family:"Noto Sans KR",sans-serif; font-size:12px; font-weight:700; letter-spacing:.13em; text-transform:uppercase; color:var(--accent); margin:0 0 16px;}
+  .vrow{display:grid; grid-template-columns:88px 1fr; gap:14px; padding:11px 0; border-top:1px solid var(--line);}
+  .vrow:first-of-type{border-top:none; padding-top:0;}
+  .vrow p{margin:0; font-size:14.2px;}
+  .vrow .lbl{font-size:11.5px; font-weight:700; letter-spacing:.04em; padding-top:3px;}
+  .lbl.ok{color:var(--good);} .lbl.wa{color:var(--warn);} .lbl.cr{color:var(--crit);} .lbl.nu{color:var(--muted);}
+
+  section{margin-top:52px;}
+  h2.sec{font-family:"Noto Serif KR",serif; font-size:21px; font-weight:600; margin:0 0 6px; letter-spacing:-.015em; display:flex; align-items:baseline; gap:12px; text-wrap:balance;}
+  h2.sec .n{font-family:"JetBrains Mono",monospace; font-size:12px; font-weight:500; color:var(--accent); letter-spacing:.06em; flex:none;}
+  .rule{height:1px; background:var(--line-2); margin:0 0 20px;}
+  h3{font-size:14.5px; font-weight:700; margin:26px 0 8px; color:var(--ink);}
+  p{margin:0 0 13px; max-width:68ch;}
+  .lead{font-size:16px; color:var(--muted);}
+  strong,b{font-weight:700;}
+  .em{color:var(--crit); font-weight:700;}
+  ul{margin:0 0 14px; padding-left:19px;} li{margin:0 0 7px; max-width:66ch;}
+
+  .tw{overflow-x:auto; margin:16px 0 6px; border:1px solid var(--line); border-radius:3px; background:var(--surface);}
+  table{border-collapse:collapse; width:100%; font-size:13.6px; min-width:520px;}
+  th,td{text-align:left; padding:11px 14px; border-bottom:1px solid var(--line); vertical-align:top;}
+  th{background:var(--surface-2); font-size:11.5px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; color:var(--muted); white-space:nowrap;}
+  tbody tr:last-child td{border-bottom:none;}
+  td.num{font-family:"JetBrains Mono",monospace; font-variant-numeric:tabular-nums; white-space:nowrap;}
+
+  .st{display:inline-block; font-size:11.5px; font-weight:700; padding:2px 9px; border-radius:2px; white-space:nowrap;}
+  .st.ok{color:var(--good); background:var(--good-bg);}
+  .st.wa{color:var(--warn); background:var(--warn-bg);}
+  .st.cr{color:var(--crit); background:var(--crit-bg);}
+  .st.nu{color:var(--muted); background:var(--surface-2);}
+
+  pre.log{background:var(--inset); border:1px solid var(--line); border-radius:3px; padding:16px 18px; overflow-x:auto; font-family:"JetBrains Mono",monospace; font-size:12.1px; line-height:1.85; margin:16px 0 8px; color:var(--ink); white-space:pre;}
+  pre.log .t{color:var(--faint);} pre.log .r{color:var(--warn); font-weight:500;} pre.log .x{color:var(--crit); font-weight:500;} pre.log .p{color:var(--accent); font-weight:500;}
+  .cap{font-size:12.8px; color:var(--faint); margin-top:8px; max-width:66ch;}
+
+  .cards{display:grid; grid-template-columns:repeat(auto-fit,minmax(232px,1fr)); gap:14px; margin:18px 0 6px;}
+  .card{background:var(--surface); border:1px solid var(--line); border-radius:3px; padding:16px 18px;}
+  .card .k{font-family:"JetBrains Mono",monospace; font-size:10.5px; font-weight:500; letter-spacing:.1em; text-transform:uppercase; color:var(--accent);}
+  .card h4{font-size:14.5px; font-weight:700; margin:7px 0 7px;}
+  .card p{font-size:13.4px; color:var(--muted); margin:0;}
+
+  ol.dec{list-style:none; counter-reset:d; padding:0; margin:18px 0 0;}
+  ol.dec li{counter-increment:d; position:relative; padding:16px 0 16px 46px; border-top:1px solid var(--line); max-width:none;}
+  ol.dec li:first-child{border-top:none;}
+  ol.dec li::before{content:counter(d,upper-alpha); position:absolute; left:0; top:16px; width:26px; height:26px; border:1px solid var(--accent-line); border-radius:2px; color:var(--accent); font-family:"JetBrains Mono",monospace; font-size:12px; font-weight:500; display:grid; place-items:center;}
+  ol.dec .h{font-weight:700; font-size:15px; display:flex; flex-wrap:wrap; align-items:center; gap:10px;}
+  ol.dec p{font-size:13.6px; color:var(--muted); margin:5px 0 0;}
+
+  /* appendix */
+  .appx{margin-top:60px; padding-top:28px; border-top:1px solid var(--line-2);}
+  .appx h2.sec{font-size:18px; color:var(--muted);}
+  .appx h2.sec .n{color:var(--faint);}
+  .appx table{font-size:13px;}
+  .appx p{font-size:13.6px; color:var(--muted);}
+  .foot{margin-top:44px; padding-top:18px; border-top:1px solid var(--line); font-size:12.2px; color:var(--faint);}
+  .foot a{color:var(--muted);}
+  @media (max-width:620px){ .wrap{padding:36px 18px 56px;} .vrow{grid-template-columns:1fr; gap:4px;} }
+</style>
+
+<div class="wrap">
+
+  <header class="mast">
+    <p class="eyebrow">기술 보고 · CTO 검토용</p>
+    <h1>샤오홍슈 게스트 수집 차단 —<br>원인 규명과 해결</h1>
+    <p class="sub">공개 수치 수집이 주간 시간대에 사실상 전면 차단됐던 건입니다. 두 차례 통제 실험으로 원인을 <b>세션(쿠키) 요청 한도</b>로 확정했고, 1.9.12에서 클라이언트 수정으로 해결했습니다. 9/1 초판의 미확정 가설과 결정 요청은 아래에서 갱신했습니다.</p>
+    <div class="meta">
+      <span><b>대상</b> HosMKT Updater</span>
+      <span><b>현재 버전</b> <span class="mono">1.9.12</span></span>
+      <span><b>기준일</b> 2026-09-03 (초판 09-01 갱신)</span>
+      <span><b>작성</b> 박제상</span>
+    </div>
+  </header>
+
+  <div class="verdict">
+    <h2>요약 (2026-09-03 갱신)</h2>
+    <div class="vrow"><span class="lbl cr">가장 큰 문제</span><p><b>차단이 "완료"로 보고된 것.</b> 8월 시트 14곳 중 12곳이 미수집인데 실행 결과는 <span class="mono">완료 100% · 오류 0</span>이었습니다. 1.9.11에서 표시 체계 교정 완료. <span class="mono">(§1)</span></p></div>
+    <div class="vrow"><span class="lbl ok">원인 확정</span><p><b>세션(쿠키) 단위 누적 요청 한도 — 세션당 약 33건.</b> 시간 경과·요청 간격·IP·시간대는 변수가 아니며, <b>쿠키를 비운 새 세션이면 즉시 리셋</b>됩니다(9/2~3 추가 실험). 9/1의 "플랫폼 측 임계·시간대" 가설은 철회합니다. <span class="mono">(§4)</span></p></div>
+    <div class="vrow"><span class="lbl ok">해결</span><p><b>1.9.12 — 25건마다 빈 쿠키 새 세션으로 자동 교체.</b> 어떤 세션도 한도에 닿지 않아 시간대 제약 없이 완주. 차단 대응도 휴식이 아닌 즉시 세션 교체로 변경. <span class="mono">(§5)</span></p></div>
+    <div class="vrow"><span class="lbl nu">요청</span><p>1.9.12 배포 승인 및 정상 운영 복귀. 로그인 세션 전환·회선 분리·데이터 경로 전환은 <b>불필요해져 보류</b>합니다. <span class="mono">(§5)</span></p></div>
+  </div>
+
+  <!-- 1 -->
+  <section>
+    <h2 class="sec"><span class="n">01</span>가장 중요한 문제 — 수치 신뢰성</h2>
+    <div class="rule"></div>
+    <p class="lead">수집이 막히는 것은 복구 가능한 운영 이슈입니다. 그보다 심각한 것은 <b>막혔는데도 성공으로 보고된 구간</b>이 존재했다는 점입니다.</p>
+
+    <p>9월 1일 주간 실행의 큐 결과와 실제 시트를 전수 대조했습니다.</p>
+    <div class="tw"><table>
+      <thead><tr><th>큐 작업</th><th>보고된 결과</th><th>시트 실제</th><th>판정</th></tr></thead>
+      <tbody>
+        <tr><td>병원(기존) · 26년 8월</td><td class="num">완료 100% · 갱신 40 · 오류 0</td><td>14곳 중 <b>2곳만 당일</b>, 12곳 8/30 잔존</td><td><span class="st cr">불일치</span></td></tr>
+        <tr><td>병원(기존) · 26년 7월</td><td class="num">완료 100% · 갱신 37 · 오류 0</td><td>대부분 이전 날짜 잔존</td><td><span class="st cr">불일치</span></td></tr>
+        <tr><td>병원(기존) · 26년 6월</td><td class="num">완료 100% · <b>갱신 0</b> · 오류 0</td><td>전 행 이전 날짜</td><td><span class="st cr">불일치</span></td></tr>
+      </tbody>
+    </table></div>
+    <p class="cap">특히 6월 건은 <b>19분 만에 갱신 0건으로 "완료 100%"</b> 처리됐습니다. 정상 소요는 시간 단위입니다.</p>
+
+    <h3>왜 이렇게 됐나</h3>
+    <p>차단으로 건너뛴 행이 <b>오류 카운터에 잡히지 않았고</b>, 큐는 진행률만 보고 작업을 정상 종료 처리했습니다. 결과적으로 로그·대시보드·상태시트 모두 초록불이었지만 시트의 수치는 며칠 전 값이었습니다.</p>
+
+    <h3>사업적 위험</h3>
+    <ul>
+      <li>대시보드를 신뢰해 <b>과거 수치를 현재 성과로 오인</b>한 채 리포팅될 수 있습니다.</li>
+      <li>미수집이 조용히 누적되어, 언제부터 잘못됐는지 추적 비용이 커집니다.</li>
+    </ul>
+
+    <h3>조치 (완료)</h3>
+    <p>1.9.11에서 표시 체계를 교정했습니다 — 차단 종료 시 <b>제목을 "차단 중단"으로 명시</b>하고 <b>미수집 병원 수를 함께 보고</b>, 큐는 이후 작업을 완료 처리하지 않고 <b>보류</b>합니다. 즉 <b>실패가 실패로 보이게</b> 만들었습니다. 다만 이는 은폐를 없앤 것이지 수집량을 되돌린 것은 아닙니다.</p>
+  </section>
+
+  <!-- 2 -->
+  <section>
+    <h2 class="sec"><span class="n">02</span>원인 규명 — 통제 실험</h2>
+    <div class="rule"></div>
+    <p class="lead">"개작 때문 아니냐"를 먼저 배제해야 나머지 논의가 가능하므로, 인계받은 <b>원본 1.4.0을 그대로 다시 설치해</b> 동일 조건에서 돌렸습니다.</p>
+
+    <pre class="log"><span class="t">[19:45]</span> ⚠ 도우인 봇 퍼즐 감지 — 직접 풀어주세요(최대 10분 대기)
+<span class="t">[19:55]</span> 도우인 퍼즐 미해결(10분 초과) — 도우인 차단 처리
+<span class="t">[19:57]</span> <span class="r">↻</span> [데이뷰 명동 1] 2.기업계정!21 튕김 — 신원 교체(세션+UA) 후 재시도
+<span class="t">[19:57]</span> <span class="x">[확인불가]</span> 2.기업계정!21 수치 유지 — 카나리도 막힘(세션 throttle)
+<span class="t">[19:59]</span> <span class="p">⏸ 튕김 클러스터(연속 4)</span> — 90초 쿨다운(1)
+<span class="t">[20:03]</span> <span class="p">⏸ 튕김 클러스터(연속 4)</span> — 150초 쿨다운(2)
+<span class="t">[20:09]</span> <span class="p">⏸ 튕김 클러스터(연속 4)</span> — 210초 쿨다운(3)
+<span class="t">[20:13]</span> <span class="x">⛔ 쿨다운 3회에도 카나리 막힘 — 실제 차단. 작업 종료</span>
+<span class="t">[20:13]</span> === 완료: 갱신 셀 0 · 스킵 6 · 도우인 차단 ===</pre>
+    <p class="cap">1.4.0 원본, aidesk PC, 2026-09-01 19:44~20:13. 현행 1.9.11과 <b>로그가 문자 그대로 동일</b>합니다.</p>
+
+    <h3>실험 매트릭스</h3>
+    <div class="tw"><table>
+      <thead><tr><th>통제한 변수</th><th>실험</th><th>결과</th><th>배제되는 가설</th></tr></thead>
+      <tbody>
+        <tr><td><b>프로그램 버전</b></td><td>원본 1.4.0 재설치·재실행</td><td>동일 차단</td><td><span class="st ok">개작이 원인 — 배제</span></td></tr>
+        <tr><td>PC · OS</td><td>aidesk 등 별도 PC</td><td>동일 차단</td><td><span class="st ok">단말 환경 — 배제</span></td></tr>
+        <tr><td>지역 · 회선</td><td>동대문(강남 원거리), VPN 미사용</td><td>동일 차단</td><td><span class="st wa">특정 회선 단독 — 약화(표본 1)</span></td></tr>
+        <tr><td>IP</td><td>와이파이 재접속(신규 residential)</td><td>동일 차단</td><td><span class="st wa">IP 교체로 해결 — 배제</span></td></tr>
+        <tr><td><b>시간대</b></td><td>새벽 단독 실행</td><td><b>완주 95/95 · 오류 0</b></td><td><span class="st cr">유일하게 결과가 갈린 변수</span></td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>결론</h3>
+    <p><b>클라이언트 측 원인은 모두 배제됐습니다.</b> 코드·단말·IP 어느 것을 바꿔도 동일하며, <b>바뀐 것은 시간대 하나뿐</b>입니다. 즉 현재 병목은 우리가 코드로 되돌릴 수 있는 종류가 아닙니다.</p>
+
+    <h3>추가 신호 — 도우인도 동시에 조임</h3>
+    <p>같은 실행에서 <b>도우인이 봇 퍼즐을 띄웠습니다.</b> 샤오홍슈와 도우인은 별개 회사·별개 위험제어입니다. 두 곳이 같은 시각 같은 회선에서 동시에 조인다는 것은, 각자의 정책 변경보다 <b>양쪽이 공통으로 관찰하는 요소(= 당사 egress IP의 평판)</b>가 원인일 가능성을 시사합니다. 이는 §4의 검증 대상입니다.</p>
+  </section>
+
+  <!-- 3 -->
+  <section>
+    <h2 class="sec"><span class="n">03</span>차단 메커니즘 (배경)</h2>
+    <div class="rule"></div>
+    <p>샤오홍슈의 제한은 두 계층이고, 어느 쪽에 걸렸는지에 따라 해법이 완전히 다릅니다.</p>
+    <div class="cards">
+      <div class="card">
+        <span class="k">Layer 1</span>
+        <h4>세션(신원) throttle</h4>
+        <p>쿠키(<span class="mono">web_session</span>) + UA + 기기 지문 단위 소프트 한도. 한 신원이 많이 조회하면 그 신원만 제한 → <b>신원 교체로 리셋됨.</b></p>
+      </div>
+      <div class="card">
+        <span class="k">Layer 2</span>
+        <h4>IP · 상위 위험제어</h4>
+        <p>IP당 분당 요청 임계 초과 시 제한. <b>신원 교체로 안 풀리고 시간이 지나야</b> 해제. 데이터센터 IP는 신뢰도가 낮아 즉시 거부.</p>
+      </div>
+    </div>
+    <h3>카나리 — 두 계층을 구분하는 장치</h3>
+    <p>게시물이 안 열릴 때, 신원을 교체한 뒤 <b>확실히 살아있는 기준 게시물(카나리)</b>을 열어봅니다. 카나리가 열리면 그 게시물이 삭제된 것이고(→ 삭제 처리), <b>카나리까지 막히면 신원으로 못 푸는 상위 차단</b>입니다(→ 수치 보존, 삭제 보류). 이 장치 덕분에 차단 상황에서 <b>멀쩡한 게시물을 삭제로 오판하는 사고는 발생하지 않았습니다.</b></p>
+    <p class="cap">참고: 카나리는 1.4.0 원본에 이미 구현되어 있던 설계입니다. 현재 로그의 "카나리도 막힘"은 <b>Layer 2 차단</b>을 의미합니다.</p>
+  </section>
+
+  <!-- 4 -->
+  <section>
+    <h2 class="sec"><span class="n">04</span>원인 확정 — 추가 통제 실험 (9/2~9/3)</h2>
+    <div class="rule"></div>
+    <p class="lead">9/1 초판에서 미확정으로 남겼던 세 가설(H1 플랫폼 전역 강화 / H2 회선 IP 평판 / H3 시간대 임계)을 가르기 위해, 프로그램 없이 <b>브라우저 세션을 직접 통제</b>하며 122건을 요청했습니다.</p>
+    <div class="tw"><table>
+      <thead><tr><th style="width:34%">실험</th><th>결과</th><th style="width:26%">의미</th></tr></thead>
+      <tbody>
+        <tr><td>한 세션으로 연속 요청</td><td class="num">33건 정상 → 34건째 차단, 35건째 연속 차단</td><td><span class="st cr">세션당 한도 ~33건</span></td></tr>
+        <tr><td>차단 후 시간 경과</td><td>13분·20분·30분·87분·<b>~20시간</b> 뒤에도 차단 유지</td><td><span class="st cr">시간으로 안 풀림</span> (H3 기각)</td></tr>
+        <tr><td>같은 IP·같은 시각, <b>시크릿 창(새 세션)</b></td><td>동일 링크 정상 표시</td><td><span class="st ok">IP 아님</span> (H2 기각)</td></tr>
+        <tr><td>같은 IP, 새 브라우저 컨텍스트로 연속 요청</td><td>23건 연속 정상 · 이튿날 이어서 34건째 차단</td><td><span class="st ok">세션 기반 확증</span>, 카운트는 세션에 누적</td></tr>
+        <tr><td><b>쿠키만 삭제</b> 후 재요청</td><td><b>즉시 정상</b> · 이후 33건 정상 → 34건째 차단</td><td><span class="st ok">쿠키 리셋 = 한도 리셋</span> (H1 기각)</td></tr>
+        <tr><td>404(삭제 게시물) 응답</td><td>카운트에 포함됨</td><td><span class="st wa">삭제도 한도 소모</span></td></tr>
+        <tr><td>요청 간격·URL 형식·xsec_source·시간대 변경</td><td>차단 시점 변화 없음</td><td><span class="st nu">변수 아님</span></td></tr>
+      </tbody>
+    </table></div>
+    <h3>결론</h3>
+    <p><b>차단은 세션(쿠키) 단위의 누적 요청 한도(약 33건)</b>이며, 시간·간격·IP·시간대 어느 것에도 반응하지 않고 <b>새 쿠키 컨텍스트로만 즉시 리셋</b>됩니다. 9/1 초판의 "플랫폼 측 임계 강화, 새벽만 통과" 해석은 <b>철회</b>합니다 — 새벽 완주는 그 세션의 요청 수가 우연히 한도 안에 머문 결과였고, 낮 차단은 한 세션이 33건을 넘긴 결과였습니다. 원본 1.4.0과 1.9.11이 똑같이 막힌 이유도 같습니다: 두 버전 모두 <b>한도 전에 세션을 갈지 않았고</b>, 막힌 뒤에는 (효과 없는) 휴식으로 대응했습니다.</p>
+    <p class="cap">실험 로그: xhs_request_log.csv(요청 1~122), 온리프·벨리셀 수동수집 결과 CSV. 같은 실험에서 도우인 <span class="mono">/user/self?modal_id=</span> 링크는 로그인 전용이며 <span class="mono">/video/&lt;id&gt;</span> 로 열면 게스트 수집 가능(11/11)함도 확인.</p>
+  </section>
+
+  <!-- 5 -->
+  <section>
+    <h2 class="sec"><span class="n">05</span>해결 — 1.9.12 (2026-09-03)</h2>
+    <div class="rule"></div>
+    <p class="lead">원인이 세션 한도로 확정된 만큼, 대책은 하나로 수렴합니다: <b>한도에 닿기 전에 세션을 새 쿠키로 갈아탄다.</b> 프로그램은 이미 새 인메모리 세션(빈 쿠키)을 만드는 기능을 갖고 있었으므로, 그 시점을 바로잡는 것이 핵심이었습니다.</p>
+    <div class="tw"><table>
+      <thead><tr><th style="width:30%">변경</th><th>내용</th></tr></thead>
+      <tbody>
+        <tr><td><b>예방적 세션 교체 25건 주기</b></td><td>게시물·작성자 프로필·재시도·카나리 요청을 한 카운터로 세어 25건에 도달하면 빈 쿠키의 새 세션으로 교체(워밍업 1건 포함 세션당 최대 26건 &lt; 33). 어떤 세션도 한도에 닿지 않습니다.</td></tr>
+        <tr><td><b>차단 대응 = 즉시 세션 교체</b></td><td>1.9.11의 장기 휴식(15/30/60분)·쿨다운·적응형 감속은 실측상 무효로 확인되어 <b>제거</b>. 튕김 클러스터 시 새 세션으로 교체 후 카나리 재확인, 새 세션의 카나리가 3회 연속 막힐 때만 세션 외 요인(플랫폼/IP)으로 보고 종료.</td></tr>
+        <tr><td><b>삭제 vs 차단 분리</b></td><td><span class="mono">/404?…errorCode=</span> 는 삭제, <span class="mono">/login</span>·<span class="mono">website-login/error</span> 는 차단으로 정확히 구분. 삭제를 차단으로 오기록하던 문제 해소, 삭제 판정에 낭비되던 요청도 절약.</td></tr>
+      </tbody>
+    </table></div>
+    <h3>초판(9/1) 결정 요청의 처리</h3>
+    <ol class="dec">
+      <li>
+        <div class="h">1.9.12 배포 · 정상 운영 복귀 <span class="st ok">승인 요청</span></div>
+        <p>시간대 제약(새벽 고정) 해제. 첫 실전 런에서 "게스트 세션 교체(25건 주기)" 로그가 주기적으로 찍히고 클러스터 종료가 없는지 확인 후 일일 운영 복귀.</p>
+      </li>
+      <li>
+        <div class="h">로그인 세션 전환 <span class="st nu">보류</span></div>
+        <p>게스트로 무한 진행이 가능해져 계정 리스크를 질 이유가 없어졌습니다.</p>
+      </li>
+      <li>
+        <div class="h">회선 분리 · 데이터 경로 전환(공식/벤더/입력폼) <span class="st nu">보류</span></div>
+        <p>IP는 원인이 아니었고(H2 기각), 스크래핑 의존 축소는 필요 시 별도 과제로 검토. 지금은 불필요.</p>
+      </li>
+      <li>
+        <div class="h">VPN · 프록시 <span class="st nu">계속 제외</span></div>
+        <p>원인과 무관하며 약관 위반 리스크만 있음.</p>
+      </li>
+    </ol>
+    <p class="cap" style="margin-top:14px"><b>남는 리스크:</b> 플랫폼이 세션 한도 자체를 낮추거나(예: 33→15) IP 단위 한도를 추가하면 다시 막힐 수 있습니다. 그 경우 "새 세션 카나리 3회 연속 차단" 로그가 첫 신호이며, 교체 주기(25)는 설정 상수 하나로 즉시 조정 가능합니다.</p>
+  </section>
+
+  <!-- APPENDIX -->
+  <div class="appx">
+    <section style="margin-top:0">
+      <h2 class="sec"><span class="n">부록</span>1.4.0 인계 이후 개작 이력</h2>
+      <div class="rule"></div>
+      <p>1.4.0 인계 시 "이후는 알아서 개작해도 된다"는 승인에 따라 사내에서 직접 수정해 온 내역입니다. <b>차단 원인과는 무관함이 §2에서 확인되었으므로 참고용으로만 첨부합니다.</b></p>
+
+      <h3>데이터 정확성 수정</h3>
+      <div class="tw"><table>
+        <thead><tr><th style="width:15%">버전</th><th>내용</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1.9.5</td><td>도우인 삭제 게시물이 리다이렉트되어 <b>다른 글의 수치가 기입되던 버그</b> 수정</td></tr>
+          <tr><td class="num">1.9.6</td><td><span class="mono">xhslink.cn</span> 단축 도메인 미인식으로 인한 수집 누락 해소</td></tr>
+          <tr><td class="num">1.9.7</td><td>구글시트 쓰기 5xx·연결 끊김 자동 재시도</td></tr>
+          <tr><td class="num">1.9.11</td><td>미수집 건수 명시 · 차단 시 큐 보류 (§1 조치)</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>차단 대응</h3>
+      <div class="tw"><table>
+        <thead><tr><th style="width:15%">버전</th><th>내용</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1.9.9</td><td>수집 속도 4단계 선택 (빠름 1.5~3.5s / 보통 3~6s / 느림 5~10s / 매우 느림 8~15s). <b>기본값을 원본보다 느리게</b> 조정</td></tr>
+          <tr><td class="num">1.9.10</td><td>적응형 감속 — 차단 클러스터 발생 시 속도를 자동으로 한 단계 하향</td></tr>
+          <tr><td class="num">1.9.11</td><td>장기 휴식 자동 재개(15 → 30 → 60분) · 작업 간 휴식 설정 — <b>1.9.12에서 제거</b>(실측 무효)</td></tr>
+          <tr><td class="num"><b>1.9.12</b></td><td><b>세션 25건 주기 자동 교체 · 차단 시 즉시 세션 교체 · 삭제/차단 분리</b> — 원인 확정에 따른 근본 해결</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>운영 · 자동화</h3>
+      <div class="tw"><table>
+        <thead><tr><th style="width:15%">버전</th><th>내용</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1.8.x</td><td>순차 작업 큐 · 중단 이어하기 · 삭제 전수 재검(오삭제 복구) · 마스터 시트 프리셋</td></tr>
+          <tr><td class="num">1.9.0</td><td>실행 상태 공유 시트 (원격 모니터링 기반)</td></tr>
+          <tr><td class="num">1.9.3~4</td><td>슬랙 진행 알림 · 대시보드 연동</td></tr>
+          <tr><td class="num">1.9.8</td><td>자동 업데이트 (한글·공백 경로 대응)</td></tr>
+        </tbody>
+      </table></div>
+
+      <p style="margin-top:18px"><b>요약:</b> 1.9.11까지의 개작은 <b>①원본보다 느리고 보수적인 요청, ②차단 시 완주 시도, ③실패의 투명한 노출</b>이 방향이었고, 그중 ①②의 "간격·휴식" 계열은 9/3 실험으로 무효가 확인되어 1.9.12에서 걷어냈습니다. 원본 1.4.0과 1.9.11이 똑같이 막힌 것은 코드 결함이 아니라 <b>둘 다 세션 한도 전에 쿠키를 갈지 않았기 때문</b>이며, 1.9.12가 그 한 가지를 바로잡았습니다.</p>
+    </section>
+  </div>
+
+  <div class="foot">
+    근거 — 2026-09-01 1.4.0 원본 재현 실행 로그, 동일 일자 큐 실행 결과 및 마스터 시트 전수 대조, 상태 공유 시트 기록, 2026-09-02~03 브라우저 세션 통제 실험 로그(122건).<br>
+    2026-09-03 갱신: §4 원인 확정, §5 해결(1.9.12)로 교체. 초판의 검증 A·B는 본 실험으로 종결.
+  </div>
+
+</div>

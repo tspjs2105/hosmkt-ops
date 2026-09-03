@@ -1,0 +1,291 @@
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<title>샤오홍슈 수집 차단 보고</title>
+<style>
+  :root{
+    --paper:#f5f6f4; --surface:#ffffff; --surface-2:#eef0ec;
+    --ink:#171b20; --muted:#5c646e; --faint:#899099;
+    --line:#dde0db; --line-strong:#c8ccc4;
+    --accent:#0e6b74; --accent-soft:#0e6b7418;
+    --good:#2f7d55; --good-bg:#2f7d5514;
+    --warn:#a8681a; --warn-bg:#a8681a16;
+    --crit:#b23b39; --crit-bg:#b23b3914;
+    --shadow:0 1px 2px #171b200a, 0 4px 16px #171b2008;
+  }
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+    --paper:#0f1216; --surface:#171b21; --surface-2:#1e232b;
+    --ink:#e8eaed; --muted:#a2abb5; --faint:#6c757f;
+    --line:#272d35; --line-strong:#333b45;
+    --accent:#4cc3ce; --accent-soft:#4cc3ce1e;
+    --good:#6cc793; --good-bg:#6cc79318;
+    --warn:#d99a4e; --warn-bg:#d99a4e1c;
+    --crit:#e0736f; --crit-bg:#e0736f1c;
+    --shadow:0 1px 2px #0006, 0 6px 20px #0004;
+  }}
+  :root[data-theme="dark"]{
+    --paper:#0f1216; --surface:#171b21; --surface-2:#1e232b;
+    --ink:#e8eaed; --muted:#a2abb5; --faint:#6c757f;
+    --line:#272d35; --line-strong:#333b45;
+    --accent:#4cc3ce; --accent-soft:#4cc3ce1e;
+    --good:#6cc793; --good-bg:#6cc79318;
+    --warn:#d99a4e; --warn-bg:#d99a4e1c;
+    --crit:#e0736f; --crit-bg:#e0736f1c;
+    --shadow:0 1px 2px #0006, 0 6px 20px #0004;
+  }
+  *{box-sizing:border-box}
+  body{background:var(--paper); color:var(--ink);
+    font-family:"IBM Plex Sans KR",system-ui,"Malgun Gothic","Apple SD Gothic Neo",sans-serif;
+    line-height:1.65; margin:0; -webkit-font-smoothing:antialiased;}
+  .wrap{max-width:880px; margin:0 auto; padding:56px 24px 96px;}
+  .mono{font-family:"IBM Plex Mono","SFMono-Regular",ui-monospace,monospace;}
+
+  header.head{border-bottom:2px solid var(--ink); padding-bottom:20px; margin-bottom:32px;}
+  .eyebrow{font-family:"IBM Plex Mono",monospace; font-size:12px; letter-spacing:.14em;
+    text-transform:uppercase; color:var(--accent); font-weight:600; margin:0 0 10px;}
+  h1{font-size:30px; line-height:1.2; font-weight:700; margin:0 0 8px; text-wrap:balance; letter-spacing:-.01em;}
+  .sub{color:var(--muted); font-size:15px; margin:0;}
+  .meta{margin-top:14px; display:flex; flex-wrap:wrap; gap:8px 18px; font-size:12.5px; color:var(--faint);}
+  .meta .mono{color:var(--muted);}
+
+  section{margin-top:40px;}
+  h2{font-size:12px; letter-spacing:.13em; text-transform:uppercase; color:var(--muted);
+    font-weight:600; font-family:"IBM Plex Mono",monospace;
+    margin:0 0 16px; padding-bottom:8px; border-bottom:1px solid var(--line);}
+  h2 .n{color:var(--accent); margin-right:8px;}
+  p{margin:0 0 12px; max-width:66ch;}
+  .lead{font-size:15.5px;}
+
+  /* exec summary */
+  .tl{background:var(--surface); border:1px solid var(--line); border-radius:12px;
+    box-shadow:var(--shadow); overflow:hidden;}
+  .tl-row{display:flex; gap:14px; padding:16px 18px; border-bottom:1px solid var(--line);}
+  .tl-row:last-child{border-bottom:0;}
+  .tl-tag{flex:0 0 auto; width:74px; font-family:"IBM Plex Mono",monospace; font-size:11px;
+    font-weight:600; letter-spacing:.06em; text-transform:uppercase; padding-top:3px;}
+  .tl-crit .tl-tag{color:var(--crit);} .tl-warn .tl-tag{color:var(--warn);} .tl-good .tl-tag{color:var(--good);}
+  .tl-body{font-size:14.5px;} .tl-body b{font-weight:600;}
+  .tl-row.tl-crit{background:var(--crit-bg);} .tl-row.tl-warn{background:var(--warn-bg);} .tl-row.tl-good{background:var(--good-bg);}
+
+  .chips{display:flex; flex-wrap:wrap; gap:8px; margin:14px 0 0;}
+  .chip{font-family:"IBM Plex Mono",monospace; font-size:12px; padding:5px 11px; border-radius:999px;
+    background:var(--surface-2); border:1px solid var(--line); color:var(--muted); white-space:nowrap;}
+  .chip b{color:var(--ink); font-weight:600;}
+
+  /* two-card layer explainer */
+  .cards{display:grid; grid-template-columns:1fr 1fr; gap:16px;}
+  @media(max-width:640px){.cards{grid-template-columns:1fr;}}
+  .card{background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:18px 18px 16px;
+    box-shadow:var(--shadow);}
+  .card h3{margin:0 0 4px; font-size:16px; font-weight:600;}
+  .card .k{font-family:"IBM Plex Mono",monospace; font-size:11px; letter-spacing:.05em; color:var(--accent);
+    text-transform:uppercase; font-weight:600;}
+  .card p{font-size:13.5px; color:var(--muted); margin:8px 0 0; max-width:none;}
+  .card p b{color:var(--ink);}
+
+  /* console log */
+  .log{background:var(--surface-2); border:1px solid var(--line-strong); border-radius:10px;
+    padding:16px 16px; overflow-x:auto; font-family:"IBM Plex Mono",monospace; font-size:12px;
+    line-height:1.85; color:var(--muted); margin:0 0 8px;}
+  .log .t{color:var(--faint);}
+  .log .r{color:var(--accent);}
+  .log .x{color:var(--crit); font-weight:500;}
+  .log .p{color:var(--warn); font-weight:500;}
+  .cap{font-size:12.5px; color:var(--faint); margin:0;}
+
+  table{width:100%; border-collapse:collapse; font-size:13.5px; margin:2px 0 0;}
+  th,td{text-align:left; padding:11px 12px; border-bottom:1px solid var(--line); vertical-align:top;}
+  th{font-family:"IBM Plex Mono",monospace; font-size:11px; letter-spacing:.06em; text-transform:uppercase;
+    color:var(--faint); font-weight:600;}
+  tbody tr:hover{background:var(--surface-2);}
+  td .mono{font-size:12.5px; color:var(--accent); font-weight:600;}
+  .st{display:inline-block; font-family:"IBM Plex Mono",monospace; font-size:11px; font-weight:600;
+    padding:2px 8px; border-radius:6px; white-space:nowrap;}
+  .st.re{background:var(--crit-bg); color:var(--crit);}
+  .st.no{background:var(--warn-bg); color:var(--warn);}
+  .st.ok{background:var(--good-bg); color:var(--good);}
+
+  ol.opts{list-style:none; counter-reset:o; padding:0; margin:0; display:flex; flex-direction:column; gap:12px;}
+  ol.opts li{counter-increment:o; background:var(--surface); border:1px solid var(--line); border-radius:10px;
+    padding:14px 16px 14px 52px; position:relative; box-shadow:var(--shadow);}
+  ol.opts li::before{content:counter(o,upper-latin); position:absolute; left:14px; top:13px;
+    font-family:"IBM Plex Mono",monospace; font-weight:600; font-size:14px; color:var(--accent);
+    width:26px; height:26px; display:grid; place-items:center; background:var(--accent-soft); border-radius:7px;}
+  ol.opts b{font-weight:600;} ol.opts .tag{font-family:"IBM Plex Mono",monospace; font-size:10.5px;
+    letter-spacing:.05em; text-transform:uppercase; padding:2px 7px; border-radius:5px; margin-left:8px; vertical-align:middle;}
+  .tag.p1{background:var(--good-bg); color:var(--good);} .tag.mid{background:var(--accent-soft); color:var(--accent);}
+  .tag.dec{background:var(--warn-bg); color:var(--warn);} .tag.no{background:var(--crit-bg); color:var(--crit);}
+  ol.opts p{font-size:13px; color:var(--muted); margin:6px 0 0; max-width:none;}
+
+  .foot{margin-top:48px; padding-top:18px; border-top:1px solid var(--line); font-size:12px; color:var(--faint);}
+  .foot a{color:var(--accent);}
+  .foot .src{margin-top:6px; line-height:1.7;}
+</style>
+
+<div class="wrap">
+  <header class="head">
+    <p class="eyebrow">기술 보고 · 내부</p>
+    <h1>샤오홍슈 수집 차단 — 현황 · 원인 · 조치</h1>
+    <p class="sub">지정 월(8·7·6월) 수집이 반복 차단되는 건과, 프로그램이 초기→현재까지 이에 어떻게 대응해 왔는지 정리.</p>
+    <div class="meta">
+      <span>작성 <span class="mono">2026-09-01</span></span>
+      <span>현행 버전 <span class="mono">1.9.11</span></span>
+      <span>대상 <span class="mono">병원(기존) · 지정 월 수집</span></span>
+    </div>
+  </header>
+
+  <!-- EXEC SUMMARY -->
+  <div class="tl">
+    <div class="tl-row tl-crit">
+      <div class="tl-tag">증상</div>
+      <div class="tl-body">지정 월 수집이 <b>초반부터 튕김·카나리 차단 반복</b> → 각 월 앞 1~2 병원만 수집되고 사실상 중단. (8월 14곳 중 오늘 실수집 2곳)</div>
+    </div>
+    <div class="tl-row tl-warn">
+      <div class="tl-tag">원인(갱신)</div>
+      <div class="tl-body">우리 IP·PC 문제가 <b>아님</b>. <b>PC 교체 + 강남과 원거리(동대문) + VPN 미사용</b>에도 동일 재현 → 샤오홍슈의 <b>게스트(비로그인) 접근 위험제어</b>가 IP와 무관하게 낮은 임계로 트리거되는 것으로 판단(플랫폼 측 강화). <b>IP 교체로 해결 안 됨.</b></div>
+    </div>
+    <div class="tl-row tl-good">
+      <div class="tl-tag">조치</div>
+      <div class="tl-body">클라이언트 방어 3버전(<span class="mono">1.9.9→1.9.11</span>) 배포 완료 — 완주 확률·투명성↑. 단 게스트 처리량 자체는 못 되돌림. 근본 레버는 <b>운영(새벽·증분)</b> 또는 <b>로그인 세션 접근(계정 리스크, 의사결정 필요)</b>.</div>
+    </div>
+  </div>
+
+  <!-- CURRENT STATE -->
+  <section>
+    <h2><span class="n">01</span>현재 프로그램 상태</h2>
+    <p class="lead">게스트 모드(비로그인) 숨김 브라우저로 샤오홍슈·도우인 <b>공개 게시물의 수치</b>를 읽어 구글시트에 기록합니다. 자동 업데이트, 상태시트 공유, 슬랙 진행 알림, 순차 작업 큐를 갖추고 있습니다.</p>
+    <p>차단 회피 스택은 아래 순서로 동작합니다. 카나리·신원 교체·쿨다운은 <b>원본 1.4.0부터 있던 장치</b>이고(06 비교 참조), 최근 3버전이 "차단 후에도 완주"와 "누락 투명화"를 보강했습니다.</p>
+    <div class="chips">
+      <span class="chip">워밍업</span>
+      <span class="chip">신원(쿠키+UA) 로테이션</span>
+      <span class="chip">파티션 분리</span>
+      <span class="chip"><b>카나리 판정</b> — 삭제 vs 차단 구분</span>
+      <span class="chip">클러스터 쿨다운</span>
+      <span class="chip"><b>적응형 감속</b> · 1.9.10</span>
+      <span class="chip"><b>장기 휴식 재개</b> · 1.9.11</span>
+      <span class="chip"><b>미수집 정직 표시</b> · 1.9.11</span>
+    </div>
+  </section>
+
+  <!-- WHAT IS THROTTLE -->
+  <section>
+    <h2><span class="n">02</span>쓰로틀이란 — 제한이 두 계층</h2>
+    <p>샤오홍슈는 요청을 <b>두 단위</b>로 셉니다. 어느 계층에 걸렸는지에 따라 해법이 다릅니다.</p>
+    <div class="cards">
+      <div class="card">
+        <span class="k">Layer 1</span>
+        <h3>세션(신원) throttle</h3>
+        <p><b>쿠키(web_session)+UA+기기 지문</b> 단위 소프트 한도. 한 신원으로 많이 긁으면 그 신원만 막힘 → <b>새 신원으로 교체하면 리셋</b>(앱의 <span class="mono">rotateXhs</span>). web_session 쿠키는 며칠이면 만료.</p>
+      </div>
+      <div class="card">
+        <span class="k">Layer 2</span>
+        <h3>IP 위험제어(rate limit)</h3>
+        <p><b>IP당 분당 ~10–20요청</b> 초과 시 412/418 → 스로틀. <b>신원 교체로 안 풀리고, 시간(10–15분+)이 지나야</b> 해제. 데이터센터 IP(대부분 VPN)는 신뢰도 바닥이라 <b>즉시 거부</b>.</p>
+      </div>
+    </div>
+    <p style="margin-top:14px"><b>카나리로 구분:</b> 튕겼을 때 신원을 바꾸고 "확실히 살아있는 글(카나리)"을 열어봅니다. 카나리가 정상이면 신원(Layer 1) 문제, <b>카나리까지 막히면 신원으로는 못 푸는 상위(Layer 2/플랫폼) 차단</b>입니다.</p>
+  </section>
+
+  <!-- SYMPTOM / LOG -->
+  <section>
+    <h2><span class="n">03</span>증상 — 실제 로그</h2>
+    <p>데이뷰 명동 1 · <span class="mono">2.기업계정</span> 수집 중 로그. 게시물마다 <b>튕김 → 신원 교체 재시도 → 카나리도 막힘</b>이 반복되고, 연속 4건이 쌓이자 클러스터 쿨다운 + 1.9.10 적응형 감속이 발동합니다.</p>
+    <pre class="log"><span class="t">[7:20:36]</span> ▶ 행 진행: 2.기업계정 20/95
+<span class="t">[7:20:55]</span> <span class="r">↻</span> [데이뷰 명동 1] 2.기업계정!24 튕김 — 신원 교체(세션+UA) 후 재시도
+<span class="t">[7:21:14]</span> <span class="x">[확인불가]</span> 2.기업계정!24 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)
+<span class="t">[7:21:33]</span> <span class="r">↻</span> [데이뷰 명동 1] 2.기업계정!6 튕김 — 신원 교체(세션+UA) 후 재시도
+<span class="t">[7:21:51]</span> <span class="x">[확인불가]</span> 2.기업계정!6 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)
+<span class="t">[7:22:30]</span> <span class="x">[확인불가]</span> 2.기업계정!11 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)
+<span class="t">[7:23:09]</span> <span class="p">⏸ 튕김 클러스터(연속 4)</span> — 쿨다운 · 페이싱 ↓ 느림(게시물 간 5~10s)
+<span class="t">[7:23:50]</span> <span class="x">[확인불가]</span> 2.기업계정!28 수치 유지 — 카나리도 막힘(세션 throttle, 삭제 보류)
+<span class="t">[7:26:28]</span> ▶ 행 진행: 2.기업계정 45/95  <span class="t">…계속 튕김</span></pre>
+    <p class="cap">핵심: <b>카나리(중립·정상 글)까지 계속 막힘</b> = 신원 교체가 통하지 않는 상위 차단. 그리고 이 현상이 <b>새 IP·새 PC·타지역에서도 동일</b>하게 재현됨(아래).</p>
+  </section>
+
+  <!-- DIAGNOSIS -->
+  <section>
+    <h2><span class="n">04</span>원인 진단 (증거로 갱신)</h2>
+    <table>
+      <thead><tr><th style="width:34%">증거</th><th>의미</th></tr></thead>
+      <tbody>
+        <tr><td><b>초기 가설</b><br><span class="cap">같은 날 대형 런 3회 반복</span></td><td>특정 IP 누적 요청 초과로 IP 위험제어. — 새벽 <b>단독</b> 재실행 때 같은 데이터가 <b>완주</b>(데이뷰명동1 95/95, 오류 0)한 것이 뒷받침.</td></tr>
+        <tr><td>저녁 재수집 재시도</td><td>낮에 이미 걸린 IP + 피크 시간대 → 재차단.</td></tr>
+        <tr><td>와이파이 재접속(새 residential IP, VPN 미사용)</td><td>IP는 새것인데 게스트 접근 임계는 <b>동일</b>하게 걸림.</td></tr>
+        <tr><td><b>PC 교체 + 동대문(강남과 원거리) + VPN 미사용</b></td><td><b>결정적.</b> 회선·기기·지역이 전부 다른데 동일 재현 → <b>로컬(우리 IP·PC) 요인 배제.</b></td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:16px"><b>갱신된 결론:</b> 특정 IP·기기 탓이 아니라, <b>게스트(비로그인) 접근 패턴 자체</b>에 대한 샤오홍슈 위험제어가 <b>낮은 임계로 트리거</b>되는 상태로 판단됩니다(플랫폼 측 강화). IP·PC를 바꿔도 해결되지 않습니다.</p>
+    <p><b>단, 완전 봉쇄는 아님:</b> 새벽 단독 런은 완주했습니다. 즉 임계가 <b>트래픽 시간대·동시 부하에 따라 유동적</b>이고, 지금은 그 임계가 크게 낮아진 상태로 보입니다. → <b>시간대·총량이 유일하게 통하는 레버.</b></p>
+  </section>
+
+  <!-- COPING vs RESULT -->
+  <section>
+    <h2><span class="n">05</span>대처 → 결과</h2>
+    <table>
+      <thead><tr><th style="width:46%">시도한 대처</th><th>결과</th><th>판정</th></tr></thead>
+      <tbody>
+        <tr><td>페이싱 늦춤(느린 간격)</td><td>재차단</td><td><span class="st re">무효</span></td></tr>
+        <tr><td>저녁 재수집 재시도</td><td>재차단</td><td><span class="st re">무효</span></td></tr>
+        <tr><td>와이파이 재접속 = 새 IP (VPN X)</td><td>재차단</td><td><span class="st no">일시효과뿐</span></td></tr>
+        <tr><td>PC 교체 + 동대문 원거리 (VPN X)</td><td>동일 재현</td><td><span class="st re">로컬요인 배제</span></td></tr>
+        <tr><td>VPN(데이터센터 IP)</td><td>미채택 — 즉시 거부·약관 위반</td><td><span class="st re">역효과</span></td></tr>
+        <tr><td><b>새벽 단독 런</b></td><td>완주 95/95 · 오류 0</td><td><span class="st ok">유일하게 통함</span></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- VERSION HISTORY -->
+  <section>
+    <h2><span class="n">06</span>버전별 수정 이력 (원본 1.4.0 → 현재)</h2>
+    <p>출발점은 김동현 이사님께 인계받은 <b>1.4.0 원본</b>입니다. 원본 소스를 다시 풀어 직접 확인한 결과, <b>차단 방어의 핵심 골격은 1.4.0에 이미 들어 있었습니다.</b></p>
+    <div class="cards">
+      <div class="card">
+        <span class="k">1.4.0 원본에 이미 있던 것</span>
+        <h3>방어 골격</h3>
+        <p><b>카나리 판정</b>(삭제 vs 차단 구분) · <b>신원(쿠키+UA) 교체 재시도</b> · <b>클러스터 쿨다운</b>(90→300초, 최대 3회) · 인간형 지연 <span class="mono">1.5~3.5초</span> 고정(현재 기준 '빠름' 단계) · 모바일 UA 확인 폴백.</p>
+      </div>
+      <div class="card">
+        <span class="k">이후 버전이 더한 것</span>
+        <h3>감속 · 완주 · 투명화</h3>
+        <p>페이싱 4단계 선택 + <b>적응형 감속</b>(1.9.9~10, 기본값도 원본보다 느린 3~6초) · <b>장기 휴식 자동 재개</b> 15/30/60분 + <b>미수집 정직 표시</b> + 작업 간 휴식(1.9.11) · 운영 장치(작업 큐·상태시트·슬랙 알림·자동 업데이트) · 데이터 정확성 수정(도우인 허위수치·xhslink.cn 누락).</p>
+      </div>
+    </div>
+    <p class="cap" style="margin-top:10px"><b>비교가 말해주는 것:</b> 원본에 있던 방어를 그대로 유지한 채 속도는 더 보수적으로, 휴식은 더 길게 바꿔 왔는데도 차단이 재현됩니다. 즉 클라이언트 방어의 결함·후퇴가 아니라 <b>플랫폼 측 임계 강화</b>라는 04의 진단과 일치합니다.</p>
+    <table style="margin-top:16px">
+      <thead><tr><th style="width:20%">버전</th><th>대응 내용</th></tr></thead>
+      <tbody>
+        <tr><td><span class="mono">1.4.0</span></td><td><b>원본(인계본)</b> — 카나리·신원 교체·클러스터 쿨다운·1.5~3.5초 고정 페이싱까지 이미 탑재</td></tr>
+        <tr><td><span class="mono">1.8.x</span></td><td>순차 작업 큐 · 중단 이어하기 · 삭제 전수 재검(오삭제 복구)</td></tr>
+        <tr><td><span class="mono">1.9.5</span></td><td>도우인 삭제 게시물 리다이렉트 → 허위 수치 기입 차단</td></tr>
+        <tr><td><span class="mono">1.9.6</span></td><td>샤오홍슈 xhslink.cn 단축 도메인 인식(누락 재개)</td></tr>
+        <tr><td><span class="mono">1.9.7</span></td><td>구글시트 쓰기 5xx·연결끊김 자동 재시도</td></tr>
+        <tr><td><span class="mono">1.9.8</span></td><td>자동 업데이트 배치 수정(한글/공백 경로)</td></tr>
+        <tr><td><span class="mono">1.9.9</span></td><td>수집 속도 4단계 선택(빠름/보통/느림/매우 느림)</td></tr>
+        <tr><td><span class="mono">1.9.10</span></td><td><b>적응형 감속</b> — 차단 클러스터가 터질 때마다 속도를 자동으로 한 단계 낮춤</td></tr>
+        <tr><td><span class="mono">1.9.11</span></td><td><b>장기 휴식 자동 재개</b>(15→30→60분) + <b>미수집 정직 표시</b>(완료 위장 제거, 큐 보류) + 작업 간 휴식</td></tr>
+      </tbody>
+    </table>
+    <p class="cap" style="margin-top:10px">방향성: 1.9.10까지는 "덜 걸리게", 1.9.11은 "걸려도 완주하고, 못 하면 정직하게 알림". 차단 원인이 플랫폼 측이라 <b>클라이언트로는 '완화·완주·투명화'가 한계</b>이며 처리량 자체를 되돌리진 못함.</p>
+  </section>
+
+  <!-- OPTIONS -->
+  <section>
+    <h2><span class="n">07</span>남은 선택지 · 권고</h2>
+    <ol class="opts">
+      <li><b>운영 최적화</b><span class="tag p1">1순위 · 즉시 · 무비용</span>
+        <p>새벽(저트래픽) 1회 + '미완성만' 모드(오늘 수집분 스킵) + 하루 1회 원칙. 이미 검증됨(새벽 단독 완주). 지금 바로 적용 가능.</p></li>
+      <li><b>요청량 근본 축소</b><span class="tag mid">중기 · 개발</span>
+        <p>증분 수집 강화(최근 변동분만 재수집), 대상 범위 축소 등으로 IP당 요청 총량을 구조적으로 줄임.</p></li>
+      <li><b>로그인 세션 접근 전환</b><span class="tag dec">이사님 의사결정</span>
+        <p>게스트가 아닌 로그인 세션으로 접근 시 처리량 회복 가능성이 크나, <b>계정 정지 리스크</b>를 수반. 비용·리스크 판단 필요.</p></li>
+      <li><b>프록시 / VPN</b><span class="tag no">제외 권고</span>
+        <p>데이터센터 IP 즉시 거부 + 약관 위반으로 더 강한 제재 위험. 문제를 키우는 방향이라 채택하지 않음.</p></li>
+    </ol>
+  </section>
+
+  <div class="foot">
+    참고 · 샤오홍슈 제한 메커니즘(요청/분, 게스트 토큰, 데이터센터 IP 거부)은 공개 기술자료로 교차 확인.
+    <div class="src">
+      · <a href="https://dev.to/sami_8858131362756585e4f4/how-to-scrape-rednote-xiaohongshu-with-python-in-2026-the-authsigning-problem-and-how-to-3f9e">dev.to — Scraping RedNote/Xiaohongshu in 2026 (rate limit·auth)</a><br>
+      · <a href="https://github.com/Cc04122/Xiaohongshu-Anti-Ban-Strategy-2026">GitHub — Xiaohongshu Anti-Ban Strategy 2026 (fingerprint·IP trust)</a>
+    </div>
+  </div>
+</div>
