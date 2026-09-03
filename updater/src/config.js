@@ -31,6 +31,8 @@ const DEFAULTS = {
   slackHourStart: 9,
   slackHourEnd: 19,
   slackStepPct: 10,
+  // 1.9.4: 슬랙 알림 끝에 붙일 대시보드 주소(Vercel). 비면 링크 줄 생략.
+  dashboardUrl: '',
   masterTab: '', // 빈 값 = 현재 월 탭 자동
   rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
   rangeStartMonth: 1,     // 기간 시작 월(1~12)

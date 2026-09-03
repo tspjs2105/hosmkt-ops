@@ -388,6 +388,11 @@
               </select>
               <span class="path">단위 · 시작/완료/실패는 시간대와 무관하게 항상 알림</span>
             </div>
+            <div class="row">
+              <label class="lbl" for="dashboardUrl">대시보드</label>
+              <input type="text" id="dashboardUrl" placeholder="웹 대시보드 주소 (비우면 링크 생략)" style="max-width:340px" />
+              <span class="path">슬랙 알림 끝에 &quot;상세 보기&quot; 링크로 붙습니다</span>
+            </div>
           </div>
           <div class="hint">마스터·병원 시트 모두에 위 이메일을 편집자로 공유하세요. 변경 즉시 저장됩니다.</div>
         </section>
@@ -501,6 +506,7 @@
         fillHourSelect('slackHourStart', cfg.slackHourStart != null ? cfg.slackHourStart : 9);
         fillHourSelect('slackHourEnd', cfg.slackHourEnd != null ? cfg.slackHourEnd : 19);
         $('slackStepPct').value = String(cfg.slackStepPct || 10);
+        $('dashboardUrl').value = cfg.dashboardUrl || '';
         $('curVerLabel').textContent = cfg.appVersion ? '현재 v' + cfg.appVersion : '';
         syncRunEnabled();
       }
@@ -572,6 +578,9 @@
       $('slackHourEnd').addEventListener('change', (e) =>
         window.api.saveConfig({ slackHourEnd: parseInt(e.target.value, 10) })
       );
+      $('dashboardUrl').addEventListener('change', (e) => {
+        window.api.saveConfig({ dashboardUrl: (e.target.value || '').trim() });
+      });
       $('slackStepPct').addEventListener('change', (e) =>
         window.api.saveConfig({ slackStepPct: parseInt(e.target.value, 10) })
       );

@@ -61,10 +61,19 @@ function post(webhookUrl, text) {
 // 현재 상태 → 사람이 읽는 상세 줄들(슬랙 mrkdwn).
 function detailLines(st) {
   const lines = [];
-  const scope = [st.모드, st.작업].filter(Boolean).join(' · ');
+  let scope;
+  if (st.jN && !st.jI) {
+    // 큐 시작 직후: 아직 진행 중인 작업이 없다 → 계획을 보여준다.
+    const names = (st.jobs || []).map((j) => j.name).filter(Boolean).join(' → ');
+    scope = `작업 ${st.jN}개 대기` + (names ? ` · ${names.length > 180 ? names.slice(0, 180) + '…' : names}` : '');
+  } else if (st.jN) {
+    scope = [`작업 ${st.큐 || `${st.jI}/${st.jN}`}` + (st.작업 ? ` — ${st.작업}` : ''), st.모드].filter(Boolean).join(' · ');
+  } else {
+    scope = [st.모드, st.작업].filter(Boolean).join(' · ');
+  }
   if (scope) lines.push(scope);
   const pos = [];
-  if (st.큐) pos.push(`큐 ${st.큐}`);
+  if (!st.jN && st.큐) pos.push(`큐 ${st.큐}`);
   if (st.월) pos.push(st.월 + (st.mN > 1 ? ` (${st.mI}/${st.mN})` : ''));
   if (st.hN) pos.push(`병원 ${st.hK}/${st.hN}${st.병원명 ? ` (${st.병원명})` : ''}`);
   if (st.rN) pos.push(`이번 탭 ${st.rI}/${st.rN}행`);
@@ -76,8 +85,11 @@ function detailLines(st) {
   return lines;
 }
 
-function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, log = () => {} }) {
+function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, dashboardUrl = '', log = () => {} }) {
   const url = String(webhookUrl || '').trim();
+  const dash = String(dashboardUrl || '').trim();
+  // 1.9.4: 상세는 대시보드에서 본다 — 모든 알림 끝에 링크 1줄.
+  const dashLine = /^https?:\/\//.test(dash) ? `:bar_chart: 상세 보기 → ${dash}` : '';
   const enabled = /^https:\/\/hooks\.slack\.com\//.test(url);
   let lastMilestone = -1;   // 마지막으로 보낸 10% 마일스톤
   let windowOpen = null;    // 직전 틱의 시간대 개폐 상태
@@ -100,7 +112,7 @@ function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, l
     startedAt = Date.now();
     lastMilestone = -1;
     windowOpen = inWindow(hourStart, hourEnd);
-    send([`:arrow_forward: *HosMKT 수집 시작*`, ...detailLines(st)].join('\n'));
+    send([`:arrow_forward: *HosMKT 수집 시작*`, ...detailLines(st), dashLine].filter(Boolean).join('\n'));
   }
 
   // 진행 갱신. 러너 상태가 바뀔 때마다 호출되며, 실제 전송은 조건 충족 시에만.
@@ -113,7 +125,7 @@ function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, l
     if (open && windowOpen === false) {
       windowOpen = true;
       lastMilestone = Math.floor(pct / stepPct) * stepPct; // 지나간 마일스톤은 재전송 안 함
-      send([`:sunrise: *알림 시간대 시작 — 현재 진행 ${pct}%*`, '`' + bar(pct) + '`', ...detailLines(st)].join('\n'));
+      send([`:sunrise: *알림 시간대 시작 — 현재 진행 ${pct}%*`, '`' + bar(pct) + '`', ...detailLines(st), dashLine].filter(Boolean).join('\n'));
       return;
     }
     windowOpen = open;
@@ -122,7 +134,7 @@ function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, l
     const ms = Math.floor(pct / stepPct) * stepPct;
     if (ms > 0 && ms > lastMilestone && pct < 100) {
       lastMilestone = ms;
-      send([`*수집 진행 ${ms}%*`, '`' + bar(ms) + '`', ...detailLines(st)].join('\n'));
+      send([`*수집 진행 ${ms}%*`, '`' + bar(ms) + '`', ...detailLines(st), dashLine].filter(Boolean).join('\n'));
     }
   }
 
@@ -138,7 +150,7 @@ function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, l
     if (startedAt) parts.push(`소요 ${dur(Date.now() - startedAt)}`);
     const head = `${icon} *HosMKT 수집 ${state}*`;
     const scope = [st.모드, st.작업].filter(Boolean).join(' · ');
-    send([head, scope, parts.join(' · ')].filter(Boolean).join('\n'));
+    send([head, scope, parts.join(' · '), dashLine].filter(Boolean).join('\n'));
   }
 
   return { enabled, start, update, finish, _inWindow: () => inWindow(hourStart, hourEnd) };

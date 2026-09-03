@@ -117,7 +117,9 @@ function sendLog(msg) {
 // 1.9.0: 실행 상태 리포터(외부 대시보드용). 실행/큐 시작 시 생성, 종료 시 finish.
 let statusRep = null;
 let slackRep = null;
-function startStatusReporter(cfg, modeLabel) {
+// 1.9.4: deferSlackStart=true면 시작 알림을 미룬다 — 큐 실행에서 '큐 계획'을 먹인 뒤
+// 보내야 작업 목록이 담긴 시작 메시지가 나간다. 호출부가 slackStartNow()를 부른다.
+function startStatusReporter(cfg, modeLabel, deferSlackStart) {
   statusRep = null;
   slackRep = null;
   const wantSheet = !!(cfg.statusSheetId && cfg.serviceKeyPath);
@@ -127,6 +129,7 @@ function startStatusReporter(cfg, modeLabel) {
     hourStart: Number(cfg.slackHourStart) >= 0 ? Number(cfg.slackHourStart) : 9,
     hourEnd: Number(cfg.slackHourEnd) >= 0 ? Number(cfg.slackHourEnd) : 19,
     stepPct: Number(cfg.slackStepPct) > 0 ? Number(cfg.slackStepPct) : 10,
+    dashboardUrl: cfg.dashboardUrl || '',
     log: sendLog,
   });
   if (!wantSheet && !notifier.enabled) return;
@@ -145,12 +148,16 @@ function startStatusReporter(cfg, modeLabel) {
       onUpdate: slackRep ? (st, frac) => slackRep.update(st, frac) : null,
     });
     statusRep.start(modeLabel);
-    if (slackRep) slackRep.start(statusRep._st);
+    if (slackRep && !deferSlackStart) slackRep.start(statusRep._st);
   } catch (e) {
     statusRep = null;
     sendLog(`[상태공유] 시작 실패(무시): ${e && e.message ? e.message : e}`);
   }
 }
+function slackStartNow() {
+  if (slackRep && statusRep) { try { slackRep.start(statusRep._st); } catch (e) { /* 무시 */ } }
+}
+
 async function finishStatusReporter(finalState, counters) {
   const rep = statusRep; const slk = slackRep;
   statusRep = null; slackRep = null;
@@ -313,9 +320,10 @@ async function executeQueue() {
   currentControl = { stopped: false };
   currentRunLogPath = path.join(logsDir(), `queue-${fileStamp()}.txt`);
   sendRunState();
-  startStatusReporter(base, '작업 큐'); // 1.9.0: 외부 상태 공유(설정 시)
+  startStatusReporter(base, '작업 큐', true); // 1.9.0: 외부 상태 공유(설정 시)
   sendLog('=== 실행 시작 (작업 큐) ===');
   sendLog(`▶ 큐 계획: [${jobs.map((j) => j.name || '작업').join(', ')}]`);
+  slackStartNow(); // 1.9.4: 큐 목록이 반영된 뒤에 시작 알림 발송
   const results = [];
   try {
     for (let i = 0; i < jobs.length; i++) {
