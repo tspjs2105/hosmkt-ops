@@ -105,7 +105,13 @@ async function fetchLatest(repo) {
 
 // 다운로드한 zip으로 앱 폴더를 교체하는 배치를 만들어 실행하고 앱을 종료한다.
 // 배치: 앱 종료 대기 → PowerShell Expand-Archive → robocopy로 덮어쓰기 → 재실행 → 청소.
-// (영문+CRLF 필수 — 한글/LF 배치는 cmd에서 깨진 전례가 있음)
+// 1.9.8 재작성 — 실전 첫 가동(1.9.6→1.9.7)에서 두 가지로 깨진 것 수정:
+//  ① 설치 경로에 한글이 있으면(예: Desktop\박제상 작업\...) UTF-8로 쓴 배치를 cmd(CP949)가
+//     깨진 경로로 읽어 robocopy가 실패했다. → 경로를 배치 본문에 박지 않고 환경변수로 전달.
+//     배치 본문은 100% ASCII, PowerShell은 $env:로 직접 읽어 cmd 인용 문제도 회피.
+//  ② zip이 최상위 폴더 없이 평평하게 풀리는 구조면 for /d가 엉뚱한 하위폴더(locales 등)를
+//     SRC로 잡았다. → exe가 실제로 있는 위치를 확인해 SRC 결정, 없으면 실패 처리.
+//  ③ 실패 안내(수동으로 푸세요) 후 그 zip을 지워버리던 것 → 실패 시 zip 보존.
 function applyAndRestart(zipPath, log) {
   const { app } = require('electron');
   const exe = process.execPath; // ...\HosMKT-Updater-X-portable\HosMKT Updater.exe
@@ -121,34 +127,49 @@ function applyAndRestart(zipPath, log) {
     // 앱 프로세스 종료 대기(최대 ~30초)
     'set N=0',
     ':waitloop',
-    `tasklist /FI "IMAGENAME eq ${exeName}" 2>nul | find /I "${exeName}" >nul`,
+    'tasklist /FI "IMAGENAME eq %HOSMKT_EXE%" 2>nul | find /I "%HOSMKT_EXE%" >nul',
     'if errorlevel 1 goto extract',
     'set /a N+=1',
     'if %N% GEQ 30 goto extract',
     'timeout /t 1 /nobreak >nul',
     'goto waitloop',
     ':extract',
-    `powershell -NoProfile -Command "Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${extractDir}' -Force"`,
+    'powershell -NoProfile -Command "Expand-Archive -LiteralPath $env:HOSMKT_ZIP -DestinationPath $env:HOSMKT_XDIR -Force"',
     'if errorlevel 1 goto fail',
-    // zip 안의 최상위 폴더(HosMKT-Updater-*-portable)를 찾아 앱 폴더에 덮어쓰기
-    `set "SRC=${extractDir}"`,
-    `for /d %%D in ("${extractDir}\\*") do set "SRC=%%D"`,
-    `robocopy "%SRC%" "${appDir}" /E /NFL /NDL /NJH /NJS /NP >nul`,
+    // exe가 있는 곳이 진짜 SRC: 평평한 zip이면 압축 폴더 자체, 상위 폴더가 있으면 그 폴더.
+    'set "SRC=%HOSMKT_XDIR%"',
+    'if exist "%SRC%\%HOSMKT_EXE%" goto docopy',
+    'for /d %%D in ("%HOSMKT_XDIR%\*") do if exist "%%D\%HOSMKT_EXE%" set "SRC=%%D"',
+    'if not exist "%SRC%\%HOSMKT_EXE%" goto fail',
+    ':docopy',
+    'robocopy "%SRC%" "%HOSMKT_APP%" /E /NFL /NDL /NJH /NJS /NP >nul',
     'if %ERRORLEVEL% GEQ 8 goto fail',
-    `start "" "${path.join(appDir, exeName)}"`,
-    'goto cleanup',
+    'if not exist "%HOSMKT_APP%\%HOSMKT_EXE%" goto fail',
+    'start "" "%HOSMKT_APP%\%HOSMKT_EXE%"',
+    'rd /s /q "%HOSMKT_XDIR%" 2>nul',
+    'del /q "%HOSMKT_ZIP%" 2>nul',
+    'goto done',
     ':fail',
-    'echo Update failed. Please extract the zip manually:',
-    `echo   ${zipPath}`,
+    'echo Update failed. Please extract this zip into the app folder manually:',
+    'echo   %HOSMKT_ZIP%',
+    'echo App folder:',
+    'echo   %HOSMKT_APP%',
     'pause',
-    ':cleanup',
-    `rd /s /q "${extractDir}" 2>nul`,
-    `del /q "${zipPath}" 2>nul`,
+    'rd /s /q "%HOSMKT_XDIR%" 2>nul',
+    ':done',
     '(goto) 2>nul & del "%~f0"',
   ];
-  fs.writeFileSync(bat, lines.join('\r\n') + '\r\n', 'utf8');
+  // ASCII 검증 — 여기 걸리면 인코딩 사고 재발이므로 빌드 단계에서 즉시 실패시키는 게 낫다.
+  const body = lines.join('\r\n') + '\r\n';
+  for (let i = 0; i < body.length; i++) {
+    if (body.charCodeAt(i) > 126) throw new Error('update.bat에 비ASCII 문자가 섞임 — 경로는 환경변수로만 전달할 것');
+  }
+  fs.writeFileSync(bat, body, 'ascii');
   if (log) log('업데이트 적용 — 앱을 재시작합니다.');
-  spawn('cmd.exe', ['/c', 'start', '/min', '', bat], { detached: true, stdio: 'ignore', windowsVerbatimArguments: false }).unref();
+  spawn('cmd.exe', ['/c', 'start', '/min', '', bat], {
+    detached: true, stdio: 'ignore', windowsVerbatimArguments: false,
+    env: { ...process.env, HOSMKT_EXE: exeName, HOSMKT_APP: appDir, HOSMKT_ZIP: zipPath, HOSMKT_XDIR: extractDir },
+  }).unref();
   setTimeout(() => app.quit(), 300);
 }
 
