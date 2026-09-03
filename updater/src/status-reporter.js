@@ -12,6 +12,8 @@ const WRITE_INTERVAL_MS = 30000; // 통상 쓰기 간격
 const TICK_MS = 10000;           // dirty 검사 주기
 
 function makeReporter({ sheets, spreadsheetId, version = '', log = () => {} }) {
+  // 방어: makeSheetsClient의 { sheets, clientEmail } 래퍼가 그대로 들어와도 동작하게 언랩.
+  if (sheets && !sheets.spreadsheets && sheets.sheets && sheets.sheets.spreadsheets) sheets = sheets.sheets;
   const st = {
     상태: '실행 중', 모드: '', 작업: '', 큐: '',
     월: '', mI: 0, mN: 0,
@@ -48,7 +50,6 @@ function makeReporter({ sheets, spreadsheetId, version = '', log = () => {} }) {
   }
 
   async function flush(force = false) {
-    if (writing || stopped && !force) { /* 종료 후엔 force만 */ }
     if (writing) return;
     const now = Date.now();
     if (!force && now - lastWrite < WRITE_INTERVAL_MS) return;
@@ -72,6 +73,7 @@ function makeReporter({ sheets, spreadsheetId, version = '', log = () => {} }) {
       });
       lastWrite = now;
       dirty = false;
+      if (!flush._okOnce) { flush._okOnce = true; log('[상태공유] 상태 시트 기록 시작됨 ✓'); }
     } catch (e) {
       // 조용히 무시 — 상태 공유 실패가 수집을 막으면 안 된다. (진단용 1회 로그)
       if (!flush._warned) { flush._warned = true; log(`[상태공유] 기록 실패(이후 무시): ${e && e.message ? e.message : e}`); }
@@ -153,7 +155,8 @@ if (require.main === module) {
       values: { update: async (req) => { calls.push(req.requestBody.values[1]); } },
     },
   };
-  const r = makeReporter({ sheets: fakeSheets, spreadsheetId: 'x', version: '1.9.0' });
+  // 래퍼 형태({sheets:...})로 넘겨 언랩 방어까지 검증 (1.9.2 버그 재발 방지)
+  const r = makeReporter({ sheets: { sheets: fakeSheets, clientEmail: 'x@y' }, spreadsheetId: 'x', version: '1.9.2' });
   r.feedLine('▶ 처리 계획(삭제 전수 재검): [26년 7월, 26년 8월]');
   r.feedLine('▶ 진행 월: 26년 7월 (1/2)');
   r.feedLine('▶ 병원 진행: 더나 (5/10)');

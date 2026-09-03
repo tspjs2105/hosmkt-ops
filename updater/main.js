@@ -119,7 +119,8 @@ function startStatusReporter(cfg, modeLabel) {
   statusRep = null;
   if (!cfg.statusSheetId || !cfg.serviceKeyPath) return;
   try {
-    const sheets = makeSheetsClient(cfg.serviceKeyPath);
+    // makeSheetsClient는 { sheets, clientEmail } 래퍼를 반환 — 반드시 구조분해(1.9.2 수정).
+    const { sheets } = makeSheetsClient(cfg.serviceKeyPath);
     statusRep = statusReporter.makeReporter({ sheets, spreadsheetId: cfg.statusSheetId, version: app.getVersion(), log: sendLog });
     statusRep.start(modeLabel);
   } catch (e) {
