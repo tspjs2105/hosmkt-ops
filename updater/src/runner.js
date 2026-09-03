@@ -116,7 +116,7 @@ async function run({ config, log, resume = false, journal = null, control = null
     unresolved: 0, // 모든 재시도(시트 라이트 + 최종 스윕) 후에도 남은 미해결 튕김 행 수
     freshFailStreak: 0, // 새 세션(신원 교체)으로도 연속 튕긴 횟수 — 임계 도달 시 클러스터 쿨다운
     clusterCooldowns: 0, // 튕김 클러스터 쿨다운 횟수 — 3회에도 카나리 안 열리면 실제 차단
-    runMode, // 'full' | 'incompleteRecheck' | 'incomplete' — 실행 스코프
+    runMode, // 'full' | 'incompleteRecheck' | 'incomplete' | 'deletedRecheck' — 실행 스코프
     undeleted: 0, // 재검증에서 오삭제로 밝혀져 삭제날짜를 지운 행 수
     stopped: false,
     blocked: false, // 게스트 스티키 차단으로 중단됐는지
@@ -610,17 +610,23 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   //  'full'             — 모든 행 재수집(수치 최신화). 삭제날짜 행은 스킵(확정).
   //  'incompleteRecheck'— 수치 빈 행 + 삭제날짜 행 재검증(살아있으면 삭제날짜 지우고 갱신). 채워진 정상행 스킵.
   //  'incomplete'       — 수치 빈 행만. 삭제날짜·채워진 행 모두 스킵.
+  //  'deletedRecheck'   — 삭제날짜 찍힌 행만 전수 재검증. 살아있으면 삭제날짜 지우고 수치 갱신.
+  //                       미완/정상행은 전부 스킵 → 과거 오삭제만 빠르게 되살리는 전용 모드.
   const mode = summary.runMode || 'full';
   const delRaw = cols.deleted !== -1 ? String((row[cols.deleted] && row[cols.deleted].value) || '').trim() : '';
   const hasDeleted = delRaw !== '';
   let isRecheck = false; // 삭제날짜 행 재검증 중(살아있으면 되살림)
   if (hasDeleted) {
-    if (mode === 'incompleteRecheck') {
+    if (mode === 'incompleteRecheck' || mode === 'deletedRecheck') {
       isRecheck = true; // 삭제 재검증 진행
     } else {
       summary.skipped++;
       return; // full·incomplete: 삭제 확정 행은 스킵
     }
+  } else if (mode === 'deletedRecheck') {
+    // 삭제 전수 재검: 삭제날짜 없는 행(미완·정상 모두)은 손대지 않는다.
+    summary.skipped++;
+    return;
   } else if (mode !== 'full') {
     // incomplete·incompleteRecheck: 수집상태가 오늘 날짜로 시작하면 이번 실행에서 이미 성공 처리됨 → 스킵.
     // 차단 스탬프('차단 ...')는 오늘로 시작하지 않으므로 재시도 대상으로 남는다(미완/차단만 재처리).

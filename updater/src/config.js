@@ -25,7 +25,7 @@ const DEFAULTS = {
   // 맥: 개발용 하드코딩 경로. 윈도우: 빈 값 → 사용자가 UI 파일선택으로 지정.
   serviceKeyPath: process.platform === 'darwin' ? '/Users/user/Workspace/HosMKT/hosmkt-updater/hosmkt-service.json' : '',
   showBrowser: true,
-  runMode: 'full', // 실행 스코프: 'full'(전체) | 'incompleteRecheck'(미완+삭제재검) | 'incomplete'(미완성만)
+  runMode: 'full', // 실행 스코프: 'full'(전체) | 'incompleteRecheck'(미완+삭제재검) | 'incomplete'(미완성만) | 'deletedRecheck'(삭제 전수 재검)
   loginSites: [], // 관리 대상 사이트(키명은 저장 파일 호환 위해 유지). 비어 있으면 수집할 대상이 없음.
 };
 

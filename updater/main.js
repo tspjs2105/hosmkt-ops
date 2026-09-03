@@ -202,7 +202,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
   sendLog(resume ? '=== 실행 시작 (이어서 진행) ===' : '=== 실행 시작 ===');
   try {
     const cfg = loadConfig();
-    const runMode = ['full', 'incompleteRecheck', 'incomplete'].includes(cfg.runMode) ? cfg.runMode : 'full';
+    const runMode = ['full', 'incompleteRecheck', 'incomplete', 'deletedRecheck'].includes(cfg.runMode) ? cfg.runMode : 'full';
     const summary = await runner.run({
       config: cfg, log: sendLog, resume, journal, control: currentControl, only, onlyTabs, runMode,
       notify, lastDouyinUrl: loadState().lastDouyinUrl,
@@ -213,7 +213,8 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     const stopTag = summary.stopped ? ' (정지됨)' : '';
     const douyinTag = summary.douyinBlocked ? ' · 도우인 차단' : '';
     const offTag = summary.offTarget > 0 ? ` · 대상외 ${summary.offTarget}` : '';
-    const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${douyinTag}`;
+    const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
+    const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows}${undelTag} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${douyinTag}`;
     const errTag = summary.errors.length ? ` (오류 ${summary.errors.length}건)` : '';
     notify('HosMKT 갱신 완료' + resumeTag + stopTag + errTag, body);
     sendLog(`=== 완료: ${body} ===`);
