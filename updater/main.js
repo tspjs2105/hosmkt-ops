@@ -27,6 +27,7 @@ const { loadConfig, saveConfig, PRESET_SITES } = require('./src/config');
 const { readServiceEmail, makeSheetsClient, getSheetTabs, todayIso, getMasterHospitals, currentMonthTabName, currentYearMonthTab, scopeKey, journalScopeKey } = require('./src/sheets');
 const runner = require('./src/runner');
 const journal = require('./src/journal');
+const updater = require('./src/updater');
 
 let mainWindow = null;
 let cronJob = null;
@@ -339,9 +340,25 @@ async function executeQueue() {
 // ---------- IPC ----------
 ipcMain.handle('run-queue', () => executeQueue());
 
+// 1.8.9: 수동 업데이트 확인(설정의 [지금 확인] 버튼). 실행 중에는 교체가 위험하므로 거부.
+ipcMain.handle('check-update', async () => {
+  const cfg = loadConfig();
+  if (!cfg.updateRepo) return { ok: false, error: '저장소가 설정되지 않음' };
+  if (isRunning) {
+    sendLog('실행 중에는 업데이트할 수 없습니다 — 끝난 뒤 다시 확인하세요.');
+    return { ok: false, error: '실행 중' };
+  }
+  try {
+    const r = await updater.checkForUpdate({ repo: cfg.updateRepo, win: mainWindow, log: sendLog, interactive: true });
+    return { ok: true, result: r };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
 ipcMain.handle('get-config', () => {
   const cfg = loadConfig();
-  return { ...cfg, clientEmail: cfg.serviceKeyPath ? readServiceEmail(cfg.serviceKeyPath) : '' };
+  return { ...cfg, appVersion: app.getVersion(), clientEmail: cfg.serviceKeyPath ? readServiceEmail(cfg.serviceKeyPath) : '' };
 });
 
 ipcMain.handle('save-config', (_e, patch) => {
@@ -519,6 +536,14 @@ app.whenReady().then(async () => {
     }
     if (clearedSites) sendLog('앱 시작 — 사이트 세션 초기화(게스트 모드 보장).');
     rescheduleCron();
+    // 1.8.9: 시작 시 업데이트 확인(설정에 저장소가 있을 때만). 실패해도 앱 사용에 영향 없음.
+    setTimeout(() => {
+      const cfg = loadConfig();
+      if (cfg.updateRepo && !isRunning) {
+        updater.checkForUpdate({ repo: cfg.updateRepo, win: mainWindow, log: sendLog, interactive: false })
+          .catch((e) => sendLog(`업데이트 확인 오류: ${e && e.message ? e.message : e}`));
+      }
+    }, 2500);
   });
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

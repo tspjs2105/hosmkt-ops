@@ -20,6 +20,8 @@ const DEFAULTS = {
   //         rangeEndMode, rangeEndYear, rangeEndMonth, runMode}] — 위에서부터 한 작업씩 순차 실행.
   //         동시 실행 없음(차단 회피 페이싱 유지). 병원 선택은 저장하지 않음(전체 대상).
   queue: [],
+  // 1.8.9: 업데이트 확인용 GitHub 공개 저장소 "owner/repo". 빈 값이면 확인 안 함.
+  updateRepo: '',
   masterTab: '', // 빈 값 = 현재 월 탭 자동
   rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
   rangeStartMonth: 1,     // 기간 시작 월(1~12)

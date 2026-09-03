@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('api', {
   listHospitals: () => ipcRenderer.invoke('list-hospitals'),
   runNow: (payload) => ipcRenderer.invoke('run-now', payload),
   runQueue: () => ipcRenderer.invoke('run-queue'),
+  checkUpdate: () => ipcRenderer.invoke('check-update'),
   stopRun: () => ipcRenderer.invoke('stop-run'),
   clearLog: (text) => ipcRenderer.invoke('clear-log', text),
   onLog: (cb) => ipcRenderer.on('log', (_e, line) => cb(line)),
