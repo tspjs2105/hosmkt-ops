@@ -308,13 +308,39 @@ function isRateLimit(err) {
   return code === 429 || code === 403 && /rate|quota/i.test(reason) ||
     /rateLimit|quota|RESOURCE_EXHAUSTED/i.test(reason + msg);
 }
+// 1.9.7: 구글 서버 일시 장애(5xx HTML 페이지)·연결 끊김도 재시도 대상.
+// 실측: batchUpdate가 'Error 502 (Server Error)' HTML 본문이나 'socket hang up'으로
+// 즉시 실패해 해당 행이 오류로 새던 사례 3건(셀린명동·온리프·블리비 기자단) — 재시도면 조용히 회복된다.
+function isTransient(err) {
+  if (isRateLimit(err)) return true;
+  const code = Number(err && (err.code || err.status));
+  if (code >= 500 && code < 600) return true;
+  const msg = String((err && err.message) || '');
+  return /socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|network|Error 50\d \(Server Error\)/i.test(msg);
+}
+// 오류 패널 정리용: 구글 5xx HTML 본문이 통째로 로그에 찍히지 않게 요약한다.
+function tidyErrMessage(err) {
+  const msg = String((err && err.message) || err || '');
+  const m = msg.match(/Error (5\d\d) \(Server Error\)/);
+  if (m || /^\s*<!DOCTYPE html>/i.test(msg)) {
+    return `Google Sheets 서버 일시 오류(${m ? m[1] : '5xx'}) — 재시도 소진, 다음 실행에서 자동 회복`;
+  }
+  if (/socket hang up|ECONNRESET/i.test(msg)) {
+    return 'Google Sheets 연결 끊김(socket hang up) — 재시도 소진, 다음 실행에서 자동 회복';
+  }
+  return msg;
+}
 async function withRetry(fn, label = 'sheets') {
   const MAX = 5;
   for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
     } catch (err) {
-      if (!isRateLimit(err) || attempt >= MAX) throw err;
+      if (!isTransient(err) || attempt >= MAX) {
+        // 권한 오류 등 실제 원인은 원문 유지, 일시 장애는 읽기 좋은 한 줄로.
+        if (isTransient(err)) { try { err.message = tidyErrMessage(err); } catch (e) { /* 무시 */ } }
+        throw err;
+      }
       const wait = Math.min(60000, 1000 * 2 ** attempt) + Math.floor(Math.random() * 1000);
       await new Promise((r) => setTimeout(r, wait));
     }
@@ -461,6 +487,21 @@ module.exports = {
 
 // ---------- 셀프테스트 ----------
 if (require.main === module) {
+  // 1.9.7: 일시 장애 판정·메시지 정리
+  (function(){
+    const assert2 = require('assert');
+    const html502 = { message: '<!DOCTYPE html>\n<html lang=en>...<title>Error 502 (Server Error)!!1</title>...' };
+    const hang = { message: 'request to https://sheets.googleapis.com/... failed, reason: socket hang up' };
+    const perm = { code: 403, message: 'The caller does not have permission', errors: [{ reason: 'forbidden' }] };
+    assert2.strictEqual(isTransient(html502), true);
+    assert2.strictEqual(isTransient(hang), true);
+    assert2.strictEqual(isTransient({ code: 503, message: 'x' }), true);
+    assert2.strictEqual(isTransient(perm), false);
+    assert2.ok(/502/.test(tidyErrMessage(html502)));
+    assert2.ok(/socket hang up/.test(tidyErrMessage(hang)));
+    assert2.strictEqual(tidyErrMessage(perm), 'The caller does not have permission');
+  })();
+
   const assert = require('assert');
 
   // parseMetric
