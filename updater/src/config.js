@@ -6,7 +6,7 @@ const path = require('path');
 // 빠른 추가용 프리셋. 이 host에 매칭되는 URL로 관리 대상 사이트를 추가하면 수집 창과
 // 같은 partition을 쓰도록 고정 — partition이 관리 대상 판정(managedXhs/managedDouyin) 기준.
 const PRESET_SITES = [
-  { id: 'xhs', name: '샤오홍슈', url: 'https://www.xiaohongshu.com', partition: 'persist:xhs', cookieName: 'web_session', hosts: ['xiaohongshu.com', 'xhslink.com', 'rednote.com'] },
+  { id: 'xhs', name: '샤오홍슈', url: 'https://www.xiaohongshu.com', partition: 'persist:xhs', cookieName: 'web_session', hosts: ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'] },
   { id: 'douyin', name: '도우인', url: 'https://www.douyin.com', partition: 'persist:douyin', cookieName: 'sessionid', hosts: ['douyin.com'] },
 ];
 

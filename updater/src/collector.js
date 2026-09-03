@@ -13,7 +13,7 @@ const DOUYIN_POLL_INTERVAL_MS = 500;
 const DOUYIN_POLL_MAX = 16;
 
 const DOUYIN_HOSTS = ['douyin.com', 'v.douyin.com'];
-const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'rednote.com'];
+const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com']; // 1.9.6: .cn 단축 도메인 추가
 
 // 페이지에서 interactInfo + 작성자(user) 추출하는 스크립트 (브리프의 검증된 스크립트).
 // interactInfo를 찾은 동일 note 객체의 .user에서 author를 뽑는다. user 없으면 author:null.
@@ -172,7 +172,7 @@ function isXhs(url) {
     const host = new URL(url).hostname.replace(/^www\./, '');
     return XHS_HOSTS.some((h) => host === h || host.endsWith('.' + h));
   } catch (e) {
-    return /xiaohongshu\.com|xhslink\.com/i.test(url);
+    return /xiaohongshu\.com|xhslink\.(com|cn)/i.test(url);
   }
 }
 
@@ -182,7 +182,7 @@ function isXhsPost(url) {
   try {
     const u = new URL(url);
     const host = u.hostname.replace(/^www\./, '');
-    if (host === 'xhslink.com' || host.endsWith('.xhslink.com')) return true;
+    if (/^(.+\.)?xhslink\.(com|cn)$/.test(host)) return true;
     return /\/(explore|discovery\/item)\/[A-Za-z0-9]+/.test(u.pathname);
   } catch (e) {
     return false;
@@ -628,6 +628,10 @@ if (require.main === module) {
 
   assert.strictEqual(classifyUrl('https://www.douyin.com/video/1'), 'douyin');
   assert.strictEqual(classifyUrl('https://xhslink.com/o/abc'), 'xhs');
+  // 1.9.6: xhslink.cn(신형 단축 도메인) — 미인식으로 행이 통째로 스킵되던 문제
+  assert.strictEqual(isXhs('http://xhslink.cn/o/46yjWZ7q13o'), true);
+  assert.strictEqual(classifyUrl('http://xhslink.cn/o/46yjWZ7q13o'), 'xhs');
+  assert.strictEqual(isXhsPost('http://xhslink.cn/o/46yjWZ7q13o'), true);
   assert.strictEqual(classifyUrl('https://www.xiaohongshu.com/explore/64abc'), 'xhs');
   assert.strictEqual(classifyUrl('https://blog.naver.com/x'), 'other');
 
