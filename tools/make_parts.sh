@@ -9,4 +9,4 @@ cd "$D"; rm -f "$N".part*; split -b 16000000 -d -a 2 "$N" "$N.part"; SHA=$(sha25
   printf 'for /f "skip=1 tokens=1" %%%%h in ('"'"'certutil -hashfile "%s" SHA256'"'"') do (set HASH=%%%%h& goto :got)\r\n:got\r\nset EXPECT=%s\r\n' "$N" "$SHA"
   printf 'if /i "%%HASH%%"=="%%EXPECT%%" (echo OK: SHA256 matches. You can extract the zip now.) else (echo WARNING: SHA256 mismatch! & echo got:    %%HASH%% & echo expect: %%EXPECT%%)\r\npause\r\n'
 } > "merge-$V.bat"
-cat "$PARTS" | sha256sum | cut -d' ' -f1 | grep -q "$SHA" && echo "parts OK ($SHA)"; ls -la "$N".part* "merge-$V.bat"
+cat $PARTS | sha256sum | cut -d' ' -f1 | grep -q "$SHA" && echo "parts OK ($SHA)"; ls -la "$N".part* "merge-$V.bat"

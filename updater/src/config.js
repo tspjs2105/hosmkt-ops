@@ -33,6 +33,12 @@ const DEFAULTS = {
   slackStepPct: 10,
   // 1.9.4: 슬랙 알림 끝에 붙일 대시보드 주소(Vercel). 비면 링크 줄 생략.
   dashboardUrl: '',
+  // 1.9.14: 도우인 재방문 간격. 전체 실행에서 도우인 행은 (a) 수집상태가 비었거나 실패 표시이거나
+  //  (b) 게시일이 douyinRecentDays일 이내이거나 (c) 마지막 성공 수집이 douyinRefreshDays일 이전일 때만
+  //  방문한다. 그 외(최근에 성공 수집한 오래된 게시물)는 이전 스탬프를 유지하고 건너뛴다 → 요청량·퍼즐 감소.
+  //  douyinRefreshDays=0 이면 종전처럼 매번 전량 방문.
+  douyinRefreshDays: 7,
+  douyinRecentDays: 14,
   masterTab: '', // 빈 값 = 현재 월 탭 자동
   rangeStartYear: null,   // 기간 시작 연도(예: 2026). null → 현재 연도
   rangeStartMonth: 1,     // 기간 시작 월(1~12)

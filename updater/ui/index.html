@@ -318,6 +318,12 @@
               <input id="sessionCapPerHour" type="number" min="1" max="30" step="1" style="flex:0 0 64px; min-width:64px" title="시간당 새 세션 생성 상한(기본 6)." />
             </div>
             <div class="row">
+              <label class="lbl" for="douyinRefreshDays" title="도우인 재방문 간격(일). 전체 실행에서 이 기간 안에 성공 수집한 오래된 게시물은 건너뜁니다(이전 수집상태 유지). 요청량이 줄어 봇 퍼즐이 덜 뜹니다. 0 = 매번 전량 방문.">도우인 재방문(일)</label>
+              <input id="douyinRefreshDays" type="number" min="0" max="60" step="1" style="flex:0 0 64px; min-width:64px" title="도우인 성공 수집 후 재방문까지 간격(기본 7). 0 = 매번 전량." />
+              <label class="lbl" for="douyinRecentDays" style="margin-left:8px" title="게시일이 이 일수 안이면 '최근 게시물'로 보고 재방문 간격과 무관하게 매번 수집합니다(수치가 아직 움직이는 기간).">최근 게시물(일)</label>
+              <input id="douyinRecentDays" type="number" min="0" max="90" step="1" style="flex:0 0 64px; min-width:64px" title="게시 후 이 일수 안은 매번 수집(기본 14)." />
+            </div>
+            <div class="row">
               <label class="lbl" for="masterSel">마스터 시트</label>
               <select id="masterSel" style="min-width:180px"></select>
               <button id="loadTabs">탭 불러오기</button>
@@ -507,6 +513,8 @@
         $('pacingProfile').value = cfg.pacingProfile || 'normal';
         $('interRestMin').value = cfg.interRestMin != null ? cfg.interRestMin : 3;
         $('sessionCapPerHour').value = cfg.sessionCapPerHour != null ? cfg.sessionCapPerHour : 6;
+        $('douyinRefreshDays').value = cfg.douyinRefreshDays != null ? cfg.douyinRefreshDays : 7; // 1.9.14
+        $('douyinRecentDays').value = cfg.douyinRecentDays != null ? cfg.douyinRecentDays : 14;
         renderMasters(cfg);
         savedTab = cfg.masterTab || '';
         lastCfg = cfg;
@@ -571,6 +579,18 @@
         const v = Math.max(1, Math.min(30, parseInt(e.target.value, 10) || 6));
         e.target.value = v;
         window.api.saveConfig({ sessionCapPerHour: v });
+      });
+      $('douyinRefreshDays').addEventListener('change', (e) => { // 1.9.14
+        const n = parseInt(e.target.value, 10);
+        const v = Math.max(0, Math.min(60, Number.isNaN(n) ? 7 : n));
+        e.target.value = v;
+        window.api.saveConfig({ douyinRefreshDays: v });
+      });
+      $('douyinRecentDays').addEventListener('change', (e) => {
+        const n = parseInt(e.target.value, 10);
+        const v = Math.max(0, Math.min(90, Number.isNaN(n) ? 14 : n));
+        e.target.value = v;
+        window.api.saveConfig({ douyinRecentDays: v });
       });
       $('runMode').addEventListener('change', (e) =>
         window.api.saveConfig({ runMode: e.target.value })

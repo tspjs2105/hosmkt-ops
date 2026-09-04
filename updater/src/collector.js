@@ -322,6 +322,12 @@ function xhsNoteId(url) {
 // 게시물 ID (로그용, URL 전체 대신)
 function postId(url) {
   try {
+    // 1.9.14: 도우인은 modal_id 형식(/user/self?modal_id=…)이 많아 마지막 경로 조각('self')이
+    // 게시물 ID로 찍히던 로그 혼동 제거 — 실제 방문 ID를 라벨로.
+    if (isDouyin(url)) {
+      const d = douyinPostId(url);
+      if (d) return d;
+    }
     const p = new URL(url).pathname.split('/').filter(Boolean);
     return p[p.length - 1] || url;
   } catch (e) {
@@ -772,6 +778,9 @@ if (require.main === module) {
   assert.strictEqual(douyinPostId('https://v.douyin.com/iAbCdEf/'), null);
   assert.strictEqual(douyinPostId('not a url'), null);
 
+  // 1.9.14: postId 라벨 — 도우인 modal_id 형식은 'self'가 아니라 실제 ID
+  assert.strictEqual(postId('https://www.douyin.com/user/self?from_tab_name=main&modal_id=7669736545633373541'), '7669736545633373541');
+  assert.strictEqual(postId('https://www.douyin.com/video/123'), '123');
   // normalizeDouyinUrl: self+modal_id → /video/<id>, 표준은 그대로
   assert.strictEqual(
     normalizeDouyinUrl('https://www.douyin.com/user/self?from_tab_name=main&modal_id=7649290952070478543&showTab=post'),

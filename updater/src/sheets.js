@@ -55,7 +55,42 @@ function detectColumns(rowLabels) {
     follower: find(startsWith('팔로워')),
     authorName: find(eq('이름')),
     collectedAt: find(startsWith('수집상태')),
+    postedAt: find((l) => l.includes('게시일')), // 1.9.14: 최초게시일/게시일 — 도우인 최근 게시물 우선 판정용
   };
+}
+
+// 1.9.14: 사람이 적은 날짜 칸을 느슨하게 해석 → Date(자정) 또는 null.
+// 허용: 2026-08-04 · 2026.08.04 · 2026/8/4 · 26.08.04 · 08-04 · 8.4 · 8/4 · 8.40(숫자 8.4의 소수 서식)
+// 연도 없는 형식은 now 기준 연도(미래가 되면 작년). 해석 불가 → null(호출부는 '최근'으로 취급).
+function parseLooseDate(raw, now) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return null;
+  const base = now || new Date();
+  let y = null, m = null, d = null;
+  // 구분자 뒤 공백 허용 — 시트 날짜 서식은 '2026. 8. 4'처럼 렌더링된다(formattedValue).
+  let mm = s.match(/^(\d{4})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})/);
+  if (mm) { y = +mm[1]; m = +mm[2]; d = +mm[3]; }
+  if (!mm) {
+    mm = s.match(/^(\d{2})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})/);
+    if (mm) { y = 2000 + +mm[1]; m = +mm[2]; d = +mm[3]; }
+  }
+  if (!mm) {
+    mm = s.match(/^(\d{1,2})[.\-/]\s*(\d{1,3})\.?$/); // 8.4 · 8.40 · 08-04 · 8/4 · '8. 4.'
+    if (mm) {
+      m = +mm[1]; d = +mm[2];
+      // 숫자 8.4에 소수 2자리 서식이 붙은 '8.40' → 일(日)이 31을 넘으면 끝 0을 서식 잔재로 본다.
+      if (d > 31 && mm[2].endsWith('0')) d = Math.floor(d / 10);
+    }
+  }
+  if (!mm) return null;
+  if (!(m >= 1 && m <= 12 && d >= 1 && d <= 31)) return null;
+  if (y == null) {
+    y = base.getFullYear();
+    const cand = new Date(y, m - 1, d);
+    if (cand.getTime() > base.getTime() + 86400000) y -= 1; // 미래 날짜면 작년
+  }
+  const dt = new Date(y, m - 1, d);
+  return Number.isNaN(dt.getTime()) ? null : dt;
 }
 
 // 작성자 열 갱신 규칙(항상 최신값 덮어쓰기, 단 빈 값은 덮지 않음).
@@ -451,6 +486,7 @@ async function clearColumn(sheets, spreadsheetId, tabTitle, colIdx, fromRow1Base
 }
 
 module.exports = {
+  parseLooseDate,
   HEADER_SCAN_ROWS,
   SCOPES,
   parseMetric,
@@ -487,6 +523,25 @@ module.exports = {
 
 // ---------- 셀프테스트 ----------
 if (require.main === module) {
+  // 1.9.14: 느슨한 날짜 해석
+  (function(){
+    const a = require('assert');
+    const now = new Date(2026, 8, 4); // 2026-09-04
+    const iso = (dt) => dt && `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    a.strictEqual(iso(parseLooseDate('2026-08-04', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('2026.8.4', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('26.08.04', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('8.4', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('8.40', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('08-04', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('2026. 8. 4', now)), '2026-08-04'); // 시트 날짜 서식 렌더링
+    a.strictEqual(iso(parseLooseDate('8. 4.', now)), '2026-08-04');
+    a.strictEqual(iso(parseLooseDate('12.25', now)), '2025-12-25'); // 미래 → 작년
+    a.strictEqual(parseLooseDate('', now), null);
+    a.strictEqual(parseLooseDate('메인1', now), null);
+    a.strictEqual(parseLooseDate('13.40', now), null);
+    a.strictEqual(detectColumns(['구분', '콘텐츠명', '최초게시일', '링크', '좋아요', '수집상태']).postedAt, 2);
+  })();
   // 1.9.7: 일시 장애 판정·메시지 정리
   (function(){
     const assert2 = require('assert');

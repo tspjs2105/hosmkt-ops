@@ -165,12 +165,15 @@ async function finishStatusReporter(finalState, counters) {
   if (slk && rep) { try { slk.finish(finalState, rep._st, counters || {}); } catch (e) { /* 무시 */ } }
 }
 
-function notify(title, body) {
+function notify(title, body, opts) {
   try {
     new Notification({ title, body }).show();
   } catch (e) {
     // 알림 미지원 환경 무시
   }
+  // 1.9.14: opts.slack이면 슬랙 웹훅으로도(시간대 무관). 퍼즐 대기처럼 사람이 봐야 하는 이벤트 전용 —
+  // 완료/실패 알림은 slack finish()가 따로 보내므로 여기서 중복 전송하지 않는다.
+  if (opts && opts.slack && slackRep) { try { slackRep.alert(title, body); } catch (e) { /* 무시 */ } }
 }
 
 // 스케줄 재등록
@@ -269,7 +272,11 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
     const resumeTag = resume ? ' (이어서 진행)' : '';
     const stopTag = summary.stopped ? ' (정지됨)' : '';
-    const douyinTag = summary.douyinBlocked ? ' · 도우인 차단' : '';
+    // 1.9.14: 도우인 퍼즐은 차단이 아님 — 퍼즐 횟수·이월(미처리)·확인불가·건너뜀을 표시.
+    const douyinTag = (summary.dyPuzzles > 0 ? ` · 도우인 퍼즐 ${summary.dyPuzzles}회` : '')
+      + (summary.douyinCarried > 0 ? ` · 도우인 이월 ${summary.douyinCarried}행` : '')
+      + (summary.dyUnverified > 0 ? ` · 도우인 확인불가 ${summary.dyUnverified}` : '')
+      + (summary.dySkippedFresh > 0 ? ` · 도우인 건너뜀 ${summary.dySkippedFresh}` : '');
     const offTag = summary.offTarget > 0 ? ` · 대상외 ${summary.offTarget}` : '';
     const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
     const dyTag = summary.dyRedirects > 0 ? ` · 도우인 의심삭제 ${summary.dyRedirects}` : '';
@@ -289,7 +296,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
       summary.errors.forEach((e, i) => sendLog(`  ${i + 1}. ${e}`));
     }
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('run-summary', summary);
-    await finishStatusReporter(summary.stopped ? '정지' : (summary.blocked ? stopLabel : '완료'), { updatedCells: summary.updatedCells, undeleted: summary.undeleted || 0, errors: summary.errors.length });
+    await finishStatusReporter(summary.stopped ? '정지' : (summary.blocked ? stopLabel : '완료'), { updatedCells: summary.updatedCells, undeleted: summary.undeleted || 0, errors: summary.errors.length, douyinCarried: summary.douyinCarried || 0, dyPuzzles: summary.dyPuzzles || 0 });
     return { ok: true, summary };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
@@ -369,7 +376,7 @@ async function executeQueue() {
       try {
         const summary = await runner.run({
           config: cfg, log: sendLog, resume: false, journal: null, control: currentControl,
-          only: null, onlyTabs: null, runMode, notify: null, lastDouyinUrl: loadState().lastDouyinUrl,
+          only: null, onlyTabs: null, runMode, notify, lastDouyinUrl: loadState().lastDouyinUrl, // 1.9.14: 큐에서도 퍼즐 알림
         });
         if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
         const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';

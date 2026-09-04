@@ -147,13 +147,23 @@ function makeNotifier({ webhookUrl, hourStart = 9, hourEnd = 19, stepPct = 10, d
       `삭제복구 ${num(counters.undeleted != null ? counters.undeleted : st.삭제복구)}`,
       `오류 ${num(counters.errors != null ? counters.errors : st.오류)}`,
     ];
+    if (counters.dyPuzzles) parts.push(`도우인 퍼즐 ${num(counters.dyPuzzles)}회`); // 1.9.14
+    if (counters.douyinCarried) parts.push(`도우인 이월 ${num(counters.douyinCarried)}행(퍼즐 미해결 → 다음 실행)`); // 1.9.14
     if (startedAt) parts.push(`소요 ${dur(Date.now() - startedAt)}`);
     const head = `${icon} *HosMKT 수집 ${state}*`;
     const scope = [st.모드, st.작업].filter(Boolean).join(' · ');
     send([head, scope, parts.join(' · '), dashLine].filter(Boolean).join('\n'));
   }
 
-  return { enabled, start, update, finish, _inWindow: () => inWindow(hourStart, hourEnd) };
+  // 1.9.14: 즉시 알림(퍼즐 대기 등). 시간대·마일스톤과 무관하게 항상 발송. 전송 중이면 큐 없이 재시도 1회.
+  async function alert(title, body) {
+    if (!enabled) return;
+    const text = [`:rotating_light: *${title}*`, body, dashLine].filter(Boolean).join('\n');
+    for (let i = 0; i < 20 && sending; i++) await new Promise((r) => setTimeout(r, 500)); // 진행 알림 전송 중이면 최대 10초 대기
+    await send(text);
+  }
+
+  return { enabled, start, update, finish, alert, _inWindow: () => inWindow(hourStart, hourEnd) };
 }
 
 module.exports = { makeNotifier, inWindow, kstHour, bar };
