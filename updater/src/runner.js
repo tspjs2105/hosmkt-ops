@@ -26,6 +26,9 @@ const SESSION_CAP_PER_HOUR_DEFAULT = 6;
 // 3건이면 강제 재확인.
 const CANARY_REUSE_REQS = 10;
 const LOGIN_STREAK_FORCE_CANARY = 3;
+// 1.9.15: 새 세션 첫 N건은 워밍업 튕김(/login·website-login/error·300011)이 실제 차단이 아닌 경우가 있다
+// (실측 9/4 00:22, 00:38 — 재시도로 전부 정상). sessionReqs는 워밍업 /explore 1건을 포함하므로 +1.
+const WARMUP_GRACE = 2;
 
 // 판정 불가(unknown: 타임아웃·데이터 없음)가 연속 이만큼이면 네트워크/렌더러 문제로 보고 중단
 // (100행에 헛 '차단' 스탬프를 찍지 않기 위해).
@@ -134,27 +137,30 @@ async function waitDouyinPuzzle(win, { emit, notify, control, timeoutMs }) {
   return false;
 }
 
-// 수집상태 '차단' 스탬프 기입(실패/확인불가/도우인 차단). markDeleted 행은 호출 안 함(삭제날짜가 권위).
-// full 모드는 탭 진입 시 열을 비운 뒤라 grid 값이 낡음 → 항상 기입. 재시도 경로(grid 재로드)에선
-// 이미 오늘 '차단' 스탬프면 재기입 생략.
-async function stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode }) {
-  if (cols.collectedAt === -1) return;
-  if (mode !== 'full') {
-    const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
-    if (existing.startsWith('차단') && existing.includes(today)) return;
-  }
-  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `차단 ${S.nowStamp()}`);
-}
+// 1.9.15: '차단' 스탬프 함수 제거 — 판정 못 한 행에는 아무것도 쓰지 않는다(빈칸=미수집). 실패 사유는 확인불가/링크오류/로그인필요로 분리.
 
 // 1.9.14: 수집상태 '확인불가 YYYY-MM-DD HH:mm' — 도우인 퍼즐 아닌 실패 2회(수치 못 읽음). 수치 유지.
 // 종전엔 '차단'으로 찍어 삭제·차단 집계를 오염시켰다(실제로는 대부분 느린 로드/셀렉터 미출현).
-async function stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode }) {
+async function stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail = '' }) {
   if (cols.collectedAt === -1) return;
   if (mode !== 'full') {
     const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
     if (existing.startsWith('확인불가') && existing.includes(today)) return;
   }
-  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `확인불가 ${S.nowStamp()}`);
+  const d = String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `확인불가 ${S.nowStamp()}${d ? ' ' + d : ''}`);
+}
+
+// 1.9.15: 수집상태 '링크오류 YYYY-MM-DD HH:mm 사유' — xsec_token 없음/무효(300031), 게시물 아닌 링크 등.
+// 담당자가 공유 링크를 다시 붙여야 풀리는 문제. 카나리·세션 교체 없음, 수치 유지.
+async function stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason = '' }) {
+  if (cols.collectedAt === -1) return;
+  if (mode !== 'full') {
+    const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
+    if (existing.startsWith('링크오류') && existing.includes(today)) return;
+  }
+  const rs = String(reason || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `링크오류 ${S.nowStamp()}${rs ? ' ' + rs : ''}`);
 }
 
 // 1.9.14: 도우인 최근수집 건너뛰기 판정(순수 함수). prev=이전 수집상태 원문, postedRaw=게시일 원문.
@@ -290,6 +296,14 @@ async function stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNu
 // 삭제 확정 처리: 삭제날짜 열이 있고 비었으면 오늘 날짜 기입(수치는 유지). 공용.
 async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid }) {
   summary.deadRows++;
+  // 1.9.15: 계정 단위 소멸 의심 보고용 — 아이디 열이 있으면 아이디, 없으면 첫 칸(구분: 계정1/계정2 등)으로 묶는다.
+  try {
+    const acct = String(((cols.authorId !== -1 ? row[cols.authorId] : row[0]) || {}).value || '').trim();
+    if (acct) {
+      const key = `${hospName}|${tab}|${acct}`;
+      summary.deadByAccount[key] = (summary.deadByAccount[key] || 0) + 1;
+    }
+  } catch (_) { /* 보고용 — 실패 무시 */ }
   const dateVal = S.decideDeletedDate(cols.deleted, (row[cols.deleted] && row[cols.deleted].value) || '', today);
   if (dateVal !== null) {
     await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, dateVal);
@@ -324,6 +338,9 @@ async function run({ config, log, resume = false, journal = null, control = null
     loginStreak: 0, // 1.9.13: 연속 /login 튕김 수 — LOGIN_STREAK_FORCE_CANARY 도달 시 카나리 강제 재확인
     unknownStreak: 0, // 1.9.13: 연속 판정불가 수 — UNKNOWN_STREAK_STOP 도달 시 네트워크/렌더러 문제로 중단
     loginWalls: 0, // 1.9.13: 게시물 로그인벽으로 판정한 행 수
+    linkErrors: 0, // 1.9.15: 링크오류(토큰 없음/무효·게시물 아닌 링크) 행 수
+    warmupRetries: 0, // 1.9.15: 새 세션 워밍업 튕김으로 재시도한 횟수
+    deadByAccount: {}, // 1.9.15: 병원|탭|계정 → 이번 실행 삭제판정 행 수(계정 단위 소멸 의심 보고용)
     riskControl: false, // 1.9.13: 상위 위험제어(300011)로 중단됐는지
     sessionCapPerHour: Number(config.sessionCapPerHour) > 0 ? Number(config.sessionCapPerHour) : SESSION_CAP_PER_HOUR_DEFAULT,
     rotationTimes: [], // 세션 교체 시각(최근 1시간)
@@ -790,6 +807,23 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
     rowIdx[j] = tmp;
   }
 
+  // 1.9.15: 같은 게시물 ID가 여러 행에 기재된 경우 보고(수동수집 실측: 클림홍대 기업계정 22~39행에 중복). 수집은 그대로 진행.
+  try {
+    const seen = new Map();
+    for (let r = headerRow + 1; r < grid.length; r++) {
+      const u = S.cellUrl((grid[r] || [])[cols.link]);
+      if (!u) continue;
+      const id = C.isDouyin(u) ? C.douyinPostId(u) : C.xhsNoteId(u);
+      if (!id) continue;
+      if (!seen.has(id)) seen.set(id, []);
+      seen.get(id).push(r + 1);
+    }
+    const dups = [...seen.entries()].filter(([, rows]) => rows.length > 1);
+    if (dups.length) {
+      emit(`  · [${hospName}] ${tab} 같은 게시물 중복 기재 ${dups.length}건: ` + dups.slice(0, 8).map(([id, rows]) => `${id.slice(-6)}→${rows.join(',')}행`).join(' / ') + (dups.length > 8 ? ' …' : ''));
+    }
+  } catch (_) { /* 보고용 */ }
+
   // 1.8.2: 탭 내 행 진행 표시 — 5행마다·마지막에 카운터 emit(로그 폭증 방지).
   const rowTotal = rowIdx.length;
   let rowDone = 0;
@@ -821,6 +855,11 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
   }
   const skippedHere = summary.dySkippedFresh - skippedBefore;
   if (skippedHere) emit(`  · [${hospName}] ${tab} 도우인 ${skippedHere}행 건너뜀 — ${summary.douyinRefreshDays}일 내 수집됨·오래된 게시물(이전 스탬프 유지)`);
+  // 1.9.15: 같은 계정 게시물이 이번 실행에서 3건 이상 삭제판정 → 계정 단위 소멸 의심(정지·정리)으로 묶어 보고.
+  const prefix = `${hospName}|${tab}|`;
+  for (const [key, n] of Object.entries(summary.deadByAccount || {})) {
+    if (key.startsWith(prefix) && n >= 3) emit(`  ⚠ [${hospName}] ${tab} 계정 '${key.slice(prefix.length)}' 게시물 ${n}건 삭제판정 — 계정 단위 소멸(정지·정리) 의심`);
+  }
 }
 
 // (spreadsheetId, tab)별로 튕긴 행을 묶는다 → [{ spreadsheetId, tab, hospName, rows:[r...] }].
@@ -925,11 +964,12 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     return;
   } else if (mode !== 'full') {
     // incomplete·incompleteRecheck: 수집상태가 오늘 날짜로 시작하면 이번 실행에서 이미 성공 처리됨 → 스킵.
-    // 차단 스탬프('차단 ...')는 오늘로 시작하지 않으므로 재시도 대상으로 남는다(미완/차단만 재처리).
+    // 확인불가·차단(과거 잔재) 스탬프는 오늘로 시작하지 않으므로 재시도 대상으로 남는다(미완/판정보류만 재처리).
     // incomplete 모드는 clear를 안 하므로 grid의 수집상태 값이 유효하다.
     const stamp = cols.collectedAt !== -1 ? String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim() : '';
-    if (stamp.startsWith(today) || (stamp.startsWith('로그인필요') && stamp.includes(today))) {
-      summary.skipped++; // 1.9.13: 오늘 '로그인필요' 판정 행도 이미 판단됨 → 재방문 낭비 방지
+    if (stamp.startsWith(today) || (stamp.startsWith('로그인필요') && stamp.includes(today))
+        || (stamp.startsWith('링크오류') && stamp.includes(today))) {
+      summary.skipped++; // 1.9.13: 오늘 '로그인필요' 판정 행도 이미 판단됨 → 재방문 낭비 방지. 1.9.15: 오늘 '링크오류'도(링크가 바뀌기 전엔 결과 동일)
       return;
     }
   }
@@ -939,7 +979,17 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // 게시물 아닌 xhs 링크(프로필 /user/profile 등)는 수집 자체가 불가능한 대상 —
   // 방문·신원교체 낭비 없이 확인불가로 종결(삭제 아님, 규칙 C 대상 아님).
   if (!C.isDouyin(url) && !C.isXhsPost(url)) {
-    emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 게시물 아닌 링크(프로필 등)`);
+    // 1.9.15: 담당자가 고쳐야 하는 문제 → '링크오류'로 명시(종전엔 로그만 남기고 빈칸)
+    summary.linkErrors++;
+    emit(`    [링크오류] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 게시물 아닌 링크(프로필 등)`);
+    await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: '게시물 아닌 링크(프로필 등)' });
+    return;
+  }
+  // 1.9.15: xsec_token 없는 게시물 링크 — 어떤 세션에서도 300031(실측). 방문 없이 링크오류 종결(요청 절약).
+  if (!C.isDouyin(url) && C.xhsTokenMissing(url)) {
+    summary.linkErrors++;
+    emit(`    [링크오류] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — xsec_token 없음(공유 링크 재복사 필요)`);
+    await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: 'xsec_token 없음(공유 링크 재복사)' });
     return;
   }
 
@@ -1069,6 +1119,27 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   if (!isDy && res.kind !== 'ok') {
     const tag = `[${hospName}] ${tab}!${rowNum} (${pid})`;
 
+    // 1.9.15: 워밍업 튕김 — 새 세션 첫 WARMUP_GRACE건의 login/exception은 판정 전에 같은 게시물 1회 재시도.
+    // 그 밖의 exception(300011)도 1회 재시도 후 판정한다: 잘못 판정하면 산 게시물에 삭제날짜를 찍는 최악의
+    // 결과라, 요청 1건 값어치가 충분하다(실측 00:38: 워밍업 후 첫 게시물 300011 → 재시도 정상).
+    if ((res.kind === 'login' && (summary.sessionReqs || 0) <= WARMUP_GRACE + 1) || res.kind === 'exception') {
+      if (res.kind === 'login') summary.warmupRetries++; else summary.exceptionRetries = (summary.exceptionRetries || 0) + 1;
+      emit(`    ↻ ${tag} ${res.kind === 'login' ? '/login' : 'website-login/error ' + (res.code || '')} (세션 ${summary.sessionReqs || 0}번째) — 판정 전 같은 세션 1회 재시도`);
+      await C.humanSleep();
+      const again = await C.collectPost(wins.ensureXhs(), url).catch(() => null);
+      await bumpXhsRequest(wins, summary, emit, control);
+      if (again) res = again;
+      if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; }
+    }
+
+    if (res.kind === 'token') {
+      summary.loginStreak = 0; summary.unknownStreak = 0;
+      summary.linkErrors++;
+      emit(`    [링크오류] ${tag} — ${res.detail || 'xsec_token 없음/무효(300031)'} → 수치 유지, 공유 링크 재복사 필요`);
+      await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: 'xsec_token 무효(300031, 공유 링크 재복사)' });
+      return;
+    }
+
     if (res.kind === 'dead') {
       summary.loginStreak = 0; summary.unknownStreak = 0;
       emit(`    [삭제판정] ${tag} — 명시 404(${res.detail || ''}) → 삭제`);
@@ -1087,13 +1158,13 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       if (c.status === 'exception') {
         emit(`    ⛔ 상위 위험제어 — 카나리도 website-login/error ${c.code || ''}. 세션 교체로 풀리지 않음 → 작업 중단(수 시간 뒤 재실행). ${S.nowStamp()}`);
         summary.blocked = true; summary.riskControl = true;
-        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        // 1.9.15: 판정 못 한 행에는 쓰지 않는다(빈칸=미수집 → 다음 실행이 재판정). 종전 '차단' 스탬프 제거.
         throw riskErr();
       }
       // login/none/unknown: 판정 보류 — 수치 유지, 확인불가
       summary.retryRows.push({ spreadsheetId, tab, r, hospName });
       emit(`    [확인불가] ${tag} 수치 유지 — website-login/error ${res.code || ''} + 카나리 ${c.status}`);
-      await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+      await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `website-login/error ${res.code || ''} 카나리 ${c.status}` });
       return;
     }
 
@@ -1115,7 +1186,6 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       if (c.status === 'exception') {
         emit(`    ⛔ 상위 위험제어 — 카나리 website-login/error ${c.code || ''} → 작업 중단. ${S.nowStamp()}`);
         summary.blocked = true; summary.riskControl = true;
-        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
         throw riskErr();
       }
       if (c.status === 'login') {
@@ -1133,6 +1203,18 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
               await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
               return;
             }
+            if (res.kind === 'token') { // 1.9.15
+              summary.linkErrors++;
+              emit(`    [링크오류] ${tag} — 새 세션에서 300031(xsec_token 무효) → 공유 링크 재복사 필요`);
+              await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: 'xsec_token 무효(300031, 공유 링크 재복사)' });
+              return;
+            }
+            if (res.kind === 'exception' || res.kind === 'unknown') { // 1.9.15: 로그인벽 단정 금지 — 확인불가로 보류
+              summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+              emit(`    [확인불가] ${tag} 수치 유지 — 새 세션(카나리 정상)에서 ${res.kind}${res.code ? ' ' + res.code : ''}(다음 실행에서 재판정)`);
+              await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `새 세션 ${res.kind}${res.code ? ' ' + res.code : ''}` });
+              return;
+            }
             summary.loginWalls = (summary.loginWalls || 0) + 1;
             emit(`    [로그인필요] ${tag} — 새 세션도 ${res.kind}, 세션은 정상 → 게시물 로그인벽`);
             await stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
@@ -1143,20 +1225,19 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
           emit(`    ⛔ 새 세션 카나리도 ${c2.status}${c2.code ? ' ' + c2.code : ''} — 세션 한도 아님(상위 차단) → 작업 중단. ${S.nowStamp()}`);
           summary.blocked = true;
           if (c2.status === 'exception') summary.riskControl = true;
-          await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
           throw c2.status === 'exception' ? riskErr() : blockedErr();
         } else {
           // none/unknown — 카나리로 판정 불가. 중단하지 않고 확인불가로 종결.
           summary.retryRows.push({ spreadsheetId, tab, r, hospName });
           emit(`    [확인불가] ${tag} 수치 유지 — 새 세션 카나리 ${c2.status}(판정 불가)`);
-          await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+          await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `/login 새 세션 카나리 ${c2.status}` });
           return;
         }
       } else {
         // none/unknown — 판정 보류
         summary.retryRows.push({ spreadsheetId, tab, r, hospName });
         emit(`    [확인불가] ${tag} 수치 유지 — /login + 카나리 ${c.status}(판정 불가)`);
-        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `/login 카나리 ${c.status}` });
         return;
       }
     }
@@ -1172,11 +1253,17 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
         await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
         return;
       }
+      if (res.kind === 'token') {
+        summary.linkErrors++;
+        emit(`    [링크오류] ${tag} — 재시도에서 300031(xsec_token 무효) → 공유 링크 재복사 필요`);
+        await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: 'xsec_token 무효(300031, 공유 링크 재복사)' });
+        return;
+      }
       if (res.kind === 'login' || res.kind === 'exception') {
         // 재시도에서 분류가 잡혔지만 여기서 트리를 다시 돌리진 않는다(1회 원칙) — 확인불가로 종결, 다음 실행에 재판정.
         summary.retryRows.push({ spreadsheetId, tab, r, hospName });
         emit(`    [확인불가] ${tag} 수치 유지 — 재시도 ${res.kind}(다음 실행에서 재판정)`);
-        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `재시도 ${res.kind}` });
         return;
       }
       if (res.kind === 'unknown') {
@@ -1198,7 +1285,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
         }
         summary.retryRows.push({ spreadsheetId, tab, r, hospName });
         emit(`    [확인불가] ${tag} 수치 유지 — ${res.detail || '데이터 없음'}${verdict === 'alive' ? ' (모바일 정상 표출)' : ''}`);
-        await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `${res.detail || '데이터 없음'}${verdict === 'alive' ? ' 모바일정상' : ''}` });
         return;
       }
       // ok → 아래 갱신 로직으로
@@ -1212,7 +1299,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     const why = res.detail ? ` — ${res.detail}` : '';
     emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지${why}`);
     summary.retryRows.push({ spreadsheetId, tab, r, hospName });
-    await stampBlocked({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
+    await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: res.detail || '' });
     return;
   }
 

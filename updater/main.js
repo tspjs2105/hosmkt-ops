@@ -282,7 +282,10 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     const dyTag = summary.dyRedirects > 0 ? ` · 도우인 의심삭제 ${summary.dyRedirects}` : '';
     // 1.9.11: 차단 중단이면 완료로 위장하지 않는다 — 미수집 병원 수를 명시.
     const blockTag = summary.blocked ? ` · 미수집 병원 ${summary.unvisited || 0}곳` : '';
-    const loginTag = summary.loginWalls > 0 ? ` · 로그인필요 ${summary.loginWalls}` : ''; // 1.9.13
+    const loginTag = (summary.loginWalls > 0 ? ` · 로그인필요 ${summary.loginWalls}` : '') // 1.9.13
+      + (summary.linkErrors > 0 ? ` · 링크오류 ${summary.linkErrors}` : '') // 1.9.15
+      + (summary.warmupRetries > 0 ? ` · 워밍업재시도 ${summary.warmupRetries}` : '')
+      + (summary.exceptionRetries > 0 ? ` · 300011재시도 ${summary.exceptionRetries}` : '');
     const rotTag = summary.rotations > 0 ? ` · 세션교체 ${summary.rotations}` : ''; // 1.9.13
     const body = `갱신 셀 ${summary.updatedCells} · 신규 삭제 ${summary.newDeleted} · dead ${summary.deadRows}${undelTag} · 스킵 ${summary.skipped}${offTag}${resume ? ` · 이어스킵 ${summary.resumedSkip}` : ''}${loginTag}${rotTag}${douyinTag}${dyTag}${blockTag}`;
     const errTag = summary.errors.length ? ` (오류 ${summary.errors.length}건)` : '';

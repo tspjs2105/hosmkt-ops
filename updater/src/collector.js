@@ -171,6 +171,9 @@ function nextDouyinPartition() {
 const CANARY_URLS = [
   'https://www.xiaohongshu.com/explore/6a912fc90000000010035c73?xsec_token=AB3l52CnNsnDYQ_5_3vvoM4WvQad7F_Tw-FwAD3dUn7UQ=&xsec_source=pc_search',
   'https://www.xiaohongshu.com/explore/6a70985e0000000002003c00?xsec_token=AB9x-2ups7jg1g33C805a2ZRAZ9qAJJemgQ_9YDUpppMs=&xsec_source=pc_search',
+  // 1.9.15: 벨리셀 기업 2건 추가(9/4 야간 수동수집에서 게스트 열림 확인, 토큰은 시트 값)
+  'https://www.xiaohongshu.com/explore/6a7305cc0000000008009c00?xsec_token=AB8scOQk3EyXQdYQ6PXpMH6CpvDQX5QCBUDfyZAHTPB3I=&xsec_source=pc_search',
+  'https://www.xiaohongshu.com/explore/6a745f93000000000c003000?xsec_token=ABJbDp58bLLyxXRPQ2_3lE2tR7ZPG2clw1ycXhe1tYIQU=&xsec_source=pc_search',
 ];
 // 실행 중 삭제(/404)로 판명된 카나리는 자동 제외(경고 로그). 프로세스 수명 동안 유지.
 const canaryDead = new Set();
@@ -192,7 +195,7 @@ async function canaryCheck(win) {
     if (!r) { sawUnknown += 1; continue; }
     if (r.kind === 'ok') return { status: 'ok', requests, code: '' };
     if (r.kind === 'exception') return { status: 'exception', requests, code: r.code || '' };
-    if (r.kind === 'dead') { canaryDead.add(u); continue; }
+    if (r.kind === 'dead' || r.kind === 'token') { canaryDead.add(u); continue; } // 1.9.15: 토큰 만료 카나리도 제외
     if (r.kind === 'login') { sawLogin += 1; continue; }
     sawUnknown += 1;
   }
@@ -295,7 +298,9 @@ function normalizeXhsUrl(url) {
     const id = xhsNoteId(s);
     if (id) {
       const q = (u.search || '').replace(/^\?/, '');
-      const keep = q.split('&').filter((kv) => /^(xsec_token|xsec_source)=/.test(kv));
+      // 1.9.15: 시트 링크 토큰 끝이 '='가 아니라 '%3D'로 들어온 경우 복원(실측: 그대로 열면 404).
+      const keep = q.split('&').filter((kv) => /^(xsec_token|xsec_source)=/.test(kv))
+        .map((kv) => (kv.startsWith('xsec_token=') ? kv.replace(/%3D/gi, '=') : kv));
       return 'https://www.xiaohongshu.com/explore/' + id + (keep.length ? '?' + keep.join('&') : '');
     }
     if (host === 'rednote.com') {
@@ -304,6 +309,25 @@ function normalizeXhsUrl(url) {
     return s;
   } catch (e) {
     return s;
+  }
+}
+
+// 1.9.15: 토큰 없는 게시물 링크 판정 — 실측(9/4 00:13~00:14): xsec_token이 없거나 무효하면 어떤 세션에서도
+// /404?source=/404/sec_…&error_code=300031. 방문해봐야 요청만 소모하므로 방문 전에 '링크오류'로 종결.
+// 단축링크(xhslink)는 리다이렉트로 토큰이 붙으므로 대상 아님. 노트ID를 못 뽑는 링크도 여기서 판정 안 함(기존 경로).
+function xhsTokenMissing(url) {
+  const s = String(url || '');
+  try {
+    const u = new URL(s);
+    const host = u.hostname.replace(/^www\./, '').toLowerCase();
+    if (/^(.+\.)?xhslink\.(com|cn)$/.test(host)) return false;
+    if (!xhsNoteId(s)) return false;
+    // 실측 근거가 있는 explore/discovery 형식만. user/profile/<uid>/<noteId> 형식은 방문해서 결과로 판정.
+    if (!/\/(?:explore|discovery\/item)\/[0-9a-f]{24}/.test(u.pathname)) return false;
+    const t = u.searchParams.get('xsec_token');
+    return !t || !t.trim();
+  } catch (e) {
+    return false;
   }
 }
 
@@ -363,8 +387,16 @@ function isDeadNoinfo(lastResult) {
 function classifyXhsNoinfo(res) {
   if (!res) return { kind: 'unknown', detail: '' };
   if (res.status === 'err') return { kind: 'unknown', detail: '스크립트 오류' };
-  if (isDeadNoinfo(res)) return { kind: 'dead', detail: String(res.path || '') };
   const cand = [String(res.blockedNav || ''), String(res.path || '')];
+  // 1.9.15: error_code=300031 = xsec_token 없음/무효(실측 확정: 토큰 포함으로 열리던 게시물에서 토큰만 빼면 재현).
+  //   /404?source=/404/sec_XXXX?redirectPath=…&error_code=300031 — 경로가 /404라 종전엔 '삭제'로 오판했다.
+  //   삭제도 차단도 아님 → 'token'. 카나리·세션 교체 불필요, 링크를 고쳐야 하는 문제.
+  for (const c of cand) {
+    if (c && (/error_code=300031/.test(c) || /source=(?:\/|%2F)404(?:\/|%2F)sec_/i.test(c))) {
+      return { kind: 'token', code: '300031', detail: 'xsec_token 없음/무효(300031)' };
+    }
+  }
+  if (isDeadNoinfo(res)) return { kind: 'dead', detail: String(res.path || '') };
   for (const c of cand) {
     if (!c) continue;
     if (/website-login\/error/i.test(c)) {
@@ -644,13 +676,15 @@ function makeMobileWindow() {
 async function probeMobile(win, url) {
   try {
     await loadWithTimeout(win, 'about:blank');
-    await loadWithTimeout(win, url);
+    await loadWithTimeout(win, normalizeXhsUrl(url)); // 1.9.15: %3D 복원·rednote 통일된 표준형으로(원문은 300031 유발 가능)
     await sleep(4000);
     const info = await execJs(win,
       `({url:location.href, body:(document.body&&document.body.innerText||'').slice(0,300)})`);
     if (!info) return 'ambiguous';
     const finalUrl = String(info.url || '');
     const body = String(info.body || '');
+    // 1.9.15: 토큰 오류(300031)는 삭제 표식이 아니다 — /404 판정보다 먼저 걸러 오삭제 방지.
+    if (/error_code=300031/.test(finalUrl) || /source=(?:\/|%2F)404(?:\/|%2F)sec_/i.test(finalUrl)) return 'ambiguous';
     // 게시물 정상 표출.
     if (/discovery\/item|explore\/|\/item\//.test(finalUrl) && body.length > 50) return 'post';
     // 명시적 삭제 표식.
@@ -712,6 +746,7 @@ module.exports = {
   canaryAliveCount,
   CANARY_URLS,
   classifyXhsNoinfo,
+  xhsTokenMissing,
   xhsNoteId,
   rand,
   setPacing,
@@ -837,6 +872,17 @@ if (require.main === module) {
   assert.strictEqual(downshiftPacing(), 'veryslow', '중간 tier에서도 한 단계만');
   setPacing('normal'); // 셀프테스트 후 기본 복구
 
+  // 1.9.15: 300031 토큰 오류는 삭제가 아니다
+  assert.strictEqual(classifyXhsNoinfo({ status: 'noinfo', path: '/404?source=/404/sec_UbKmhtnn?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2F6a1&error_code=300031&error_msg=Sorry' }).kind, 'token');
+  assert.strictEqual(classifyXhsNoinfo({ status: 'noinfo', path: '/404?source=%2F404%2Fsec_abc&error_code=300031' }).kind, 'token');
+  assert.strictEqual(classifyXhsNoinfo({ status: 'noinfo', path: '/404?source=note&errorCode=-510001' }).kind, 'dead');
+  assert.strictEqual(classifyXhsNoinfo({ status: 'noinfo', path: '/explore/6a1', blockedNav: 'https://www.xiaohongshu.com/404?source=/404/sec_x&error_code=300031' }).kind, 'token');
+  assert.strictEqual(xhsTokenMissing('https://www.xiaohongshu.com/explore/6a73020a0000000028000911?xsec_source=pc_search'), true);
+  assert.strictEqual(xhsTokenMissing('https://www.xiaohongshu.com/explore/6a73020a0000000028000911?xsec_token=ABc=&xsec_source=pc_search'), false);
+  assert.strictEqual(xhsTokenMissing('http://xhslink.cn/o/abc'), false);
+  assert.strictEqual(xhsTokenMissing('https://www.xiaohongshu.com/user/profile/5f1'), false);
+  assert.strictEqual(xhsTokenMissing('https://www.xiaohongshu.com/user/profile/5f1abc/6a73020a0000000028000911?xsec_source=pc_user'), false);
+  assert.ok(normalizeXhsUrl('https://www.xiaohongshu.com/explore/6a73020a0000000028000911?xsec_token=ABc%3D&xsec_source=app_share').includes('xsec_token=ABc=&'), '%3D 복원');
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore' }), true);
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore?source=404' }), true);
   assert.strictEqual(isDeadNoinfo({ status: 'noinfo', path: '/explore/64abc' }), false);
