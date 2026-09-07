@@ -317,7 +317,9 @@ function makeSheetsClient(serviceKeyPath, googleapis) {
   const g = googleapis || require('googleapis').google;
   const key = JSON.parse(require('fs').readFileSync(serviceKeyPath, 'utf8'));
   const auth = new g.auth.JWT(key.client_email, null, key.private_key, SCOPES);
-  return { sheets: g.sheets({ version: 'v4', auth }), clientEmail: key.client_email };
+  // 1.9.16: 요청 타임아웃 60초 — 장시간 대기(퍼즐 9시간) 뒤 첫 시트 호출이 끊긴 소켓에서 무한 대기하던
+  // 실측 사고(9/5 11:49 재개 직후 3시간 반 무응답, 정지도 안 먹음) 방지. 타임아웃은 일시 장애로 재시도.
+  return { sheets: g.sheets({ version: 'v4', auth, timeout: 60000 }), clientEmail: key.client_email };
 }
 
 function readServiceEmail(serviceKeyPath) {
@@ -351,7 +353,7 @@ function isTransient(err) {
   const code = Number(err && (err.code || err.status));
   if (code >= 500 && code < 600) return true;
   const msg = String((err && err.message) || '');
-  return /socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|network|Error 50\d \(Server Error\)/i.test(msg);
+  return /socket hang up|ECONNRESET|ETIMEDOUT|ECONNABORTED|timeout|timed out|EPIPE|EAI_AGAIN|ENOTFOUND|network|Error 50\d \(Server Error\)/i.test(msg);
 }
 // 오류 패널 정리용: 구글 5xx HTML 본문이 통째로 로그에 찍히지 않게 요약한다.
 function tidyErrMessage(err) {
@@ -365,11 +367,16 @@ function tidyErrMessage(err) {
   }
   return msg;
 }
+const CALL_TIMEOUT_MS = 90000; // 1.9.16: 인증 갱신 포함 호출 1건 상한(gaxios timeout이 못 잡는 경로 대비)
 async function withRetry(fn, label = 'sheets') {
   const MAX = 5;
   for (let attempt = 0; ; attempt++) {
+    let timer = null;
     try {
-      return await fn();
+      return await Promise.race([
+        fn(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 요청 ${CALL_TIMEOUT_MS / 1000}초 초과(timeout)`)), CALL_TIMEOUT_MS); }),
+      ]);
     } catch (err) {
       if (!isTransient(err) || attempt >= MAX) {
         // 권한 오류 등 실제 원인은 원문 유지, 일시 장애는 읽기 좋은 한 줄로.
@@ -378,6 +385,8 @@ async function withRetry(fn, label = 'sheets') {
       }
       const wait = Math.min(60000, 1000 * 2 ** attempt) + Math.floor(Math.random() * 1000);
       await new Promise((r) => setTimeout(r, wait));
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 }
@@ -552,6 +561,7 @@ if (require.main === module) {
     assert2.strictEqual(isTransient(hang), true);
     assert2.strictEqual(isTransient({ code: 503, message: 'x' }), true);
     assert2.strictEqual(isTransient(perm), false);
+    assert2.strictEqual(isTransient({ message: 'readTabGrid 요청 90초 초과(timeout)' }), true); // 1.9.16
     assert2.ok(/502/.test(tidyErrMessage(html502)));
     assert2.ok(/socket hang up/.test(tidyErrMessage(hang)));
     assert2.strictEqual(tidyErrMessage(perm), 'The caller does not have permission');

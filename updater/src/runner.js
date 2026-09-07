@@ -40,7 +40,68 @@ async function bumpXhsRequest(wins, summary, emit, control, n = 1) {
   summary.xhsVisits = (summary.xhsVisits || 0) + n;
   summary.sessionReqs = (summary.sessionReqs || 0) + n;
   if (summary.sessionReqs >= XHS_ROTATE_EVERY) {
+    // 1.9.16: 상한에 걸리면 여기서 잠들지 않는다(실측 9/7: 33~38분 대기 3회, 그동안 도우인 행도 멈춤).
+    // 대신 '교체 대기' 표시만 두고, 다음 샤오홍슈 행에서 시간이 됐으면 교체, 아니면 그 행을 이월하고 계속 진행.
+    const readyAt = xhsCapReadyAt(summary);
+    if (readyAt > Date.now()) {
+      if (!summary.xhsRotatePending) {
+        const cap = Number(summary.sessionCapPerHour) > 0 ? Number(summary.sessionCapPerHour) : SESSION_CAP_PER_HOUR_DEFAULT;
+        emit(`    ⏸ 세션 생성 상한(시간당 ${cap}회) — ${Math.ceil((readyAt - Date.now()) / 60000)}분 뒤 교체 가능. 그동안 샤오홍슈 행은 이월, 도우인은 계속`);
+      }
+      summary.xhsRotatePending = true;
+      summary.xhsCapReadyAt = readyAt;
+      return;
+    }
     await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기`);
+  }
+}
+
+// 1.9.16: 시간당 상한 기준으로 다음 세션 교체가 가능해지는 시각(ms). 지금 가능하면 0.
+function xhsCapReadyAt(summary) {
+  const cap = Number(summary.sessionCapPerHour) > 0 ? Number(summary.sessionCapPerHour) : SESSION_CAP_PER_HOUR_DEFAULT;
+  const now = Date.now();
+  summary.rotationTimes = (summary.rotationTimes || []).filter((t) => now - t < 3600000);
+  if (summary.rotationTimes.length < cap) return 0;
+  return summary.rotationTimes[0] + 3600000;
+}
+
+// 1.9.16: 샤오홍슈 행 방문 직전 게이트. 교체 대기 중이면 — 시간이 됐으면 교체하고 true, 아니면 행을 이월(false).
+async function xhsRotateGate({ wins, summary, emit, control, spreadsheetId, tab, r, hospName, pid, url }) {
+  if (!summary.xhsRotatePending) return true;
+  if (xhsCapReadyAt(summary) <= Date.now()) {
+    summary.xhsRotatePending = false;
+    await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기(대기 후)`);
+    return true;
+  }
+  summary.xhsDeferred.push({ spreadsheetId, tab, r, hospName, url: url || null });
+  const n = summary.xhsDeferred.length;
+  if (n <= 3 || n % 50 === 0) emit(`    [이월] [${hospName}] ${tab}!${r + 1} (${pid}) 샤오홍슈 세션 교체 대기 — 실행 말미에 재방문 (누적 ${n}행)`);
+  return false;
+}
+
+// 1.9.16: 실행 말미 샤오홍슈 이월 처리 — 교체 가능 시각까지 대기(정지 유효) → 교체 → 재방문. 또 걸리면 반복.
+async function xhsDeferredPass(ctx) {
+  const { wins, summary, emit, control } = ctx;
+  for (let round = 0; summary.xhsDeferred.length; round++) {
+    await gate(control);
+    const readyAt = xhsCapReadyAt(summary);
+    if (summary.xhsRotatePending && readyAt > Date.now()) {
+      emit(`⏸ 샤오홍슈 이월 ${summary.xhsDeferred.length}행 — 세션 교체 가능까지 ${Math.ceil((readyAt - Date.now()) / 60000)}분 대기(정지 버튼 유효)`);
+      await gatedSleep(readyAt - Date.now(), control);
+    }
+    if (summary.xhsRotatePending) {
+      summary.xhsRotatePending = false;
+      await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기(대기 후)`);
+    }
+    const batch = summary.xhsDeferred;
+    summary.xhsDeferred = [];
+    emit(`샤오홍슈 이월 라운드 ${round + 1}: ${batch.length}행 재방문`);
+    try {
+      await retryRowsOnce(batch, ctx);
+    } catch (err) {
+      summary.xhsDeferred = batch.concat(summary.xhsDeferred);
+      throw err;
+    }
   }
 }
 
@@ -56,6 +117,8 @@ async function rotateWithCap(wins, summary, emit, control, why) {
     summary.rotationTimes = summary.rotationTimes.filter((t) => Date.now() - t < 3600000);
   }
   await wins.rotateXhs(); // 내부에서 sessionReqs=1(워밍업분)·세션 카나리 캐시 리셋
+  summary.xhsRotatePending = false; // 1.9.16: 어느 경로로든 교체됐으면 대기 표시 해제
+  summary.xhsCapReadyAt = 0;
   summary.rotationTimes.push(Date.now());
   summary.rotations = (summary.rotations || 0) + 1;
   emit(`    게스트 세션 교체(빈 쿠키, ${why} · 누적 ${summary.rotations}회)`);
@@ -181,6 +244,19 @@ function douyinSkipFresh({ prev, postedRaw, refreshDays, recentDays, now }) {
   return postAgeDays > recentDays;
 }
 
+// 1.9.16: 도우인 리다이렉트 이력 기록/삭제 — summary.dyRedirects[pid] = { n, days[] } (main이 state.json에 보존)
+function noteDyRedirect(summary, pid, today) {
+  const rec = summary.dyRedirects[pid] || { n: 0, days: [] };
+  rec.n += 1;
+  if (!rec.days.includes(today)) rec.days.push(today);
+  if (rec.days.length > 10) rec.days = rec.days.slice(-10);
+  summary.dyRedirects[pid] = rec;
+  return rec;
+}
+function forgetDyRedirect(summary, pid) {
+  if (summary.dyRedirects && summary.dyRedirects[pid]) delete summary.dyRedirects[pid];
+}
+
 // 1.9.14: 도우인 퍼즐 대기 모드 진입(1회). 창은 띄워둔 채(사용자가 풀어야 함) 도우인 행은 이월하고
 // 샤오홍슈는 계속 돈다. 슬랙/OS 알림은 notify 콜백(main.js가 두 경로로 보냄).
 function douyinSessionTag(summary) {
@@ -238,8 +314,11 @@ async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summar
   let dwin = await ensureDouyinProbe(wins, summary);
   try { dwin.show(); } catch (_) { /* 무시 */ }
   const startedAt = Date.now();
-  let lastNotify = Date.now();
-  emit(`⏸ 도우인 이월 ${summary.douyinDeferred.length}행 — 퍼즐이 풀릴 때까지 대기(정지 전까지 무기한, 10분마다 알림)`);
+  // 1.9.16: 알림 간격 — 10분·30분·1시간, 그 뒤 1시간마다(실측: 밤새 대기 951분 동안 10분마다 95건 발송은 과함)
+  const schedule = [10, 30, 60];
+  let nextIdx = 0;
+  let nextAtMin = schedule[0];
+  emit(`⏸ 도우인 이월 ${summary.douyinDeferred.length}행 — 퍼즐이 풀릴 때까지 대기(정지 전까지 무기한, 알림 10분·30분·1시간·이후 매시간)`);
   for (;;) {
     await gatedSleep(5000, control);
     if (!wins.douyin || wins.douyin.isDestroyed()) {
@@ -248,9 +327,12 @@ async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summar
       continue;
     }
     if (!(await C.douyinPuzzlePresent(dwin))) return;
-    if (Date.now() - lastNotify >= 600000) {
-      lastNotify = Date.now();
-      const mins = Math.round((Date.now() - startedAt) / 60000);
+    const mins = Math.round((Date.now() - startedAt) / 60000);
+    if (mins >= nextAtMin) {
+      while (mins >= nextAtMin) { // 절전 등으로 시간이 훌쩍 지났으면 지나간 마크는 건너뛰고 1회만 알림
+        nextIdx += 1;
+        nextAtMin = nextIdx < schedule.length ? schedule[nextIdx] : nextAtMin + 60;
+      }
       emit(`    … 도우인 퍼즐 대기 중 ${mins}분 (이월 ${summary.douyinDeferred.length}행)`);
       if (typeof notify === 'function') notify('도우인 퍼즐 대기 중', `${mins}분째 대기 — 수집 창에서 퍼즐을 풀어주세요. (이월 ${summary.douyinDeferred.length}행)`, { slack: true });
     }
@@ -322,7 +404,7 @@ async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, toda
 // retryList=[{spreadsheetId,tab,r,hospName}...] 주어지면 병원 루프를 건너뛰고 그 행들만 재처리
 //   (전체 완주 후 저장한 '실패 행'만 타겟 재시도 — 이미 된 행 재스캔 방지).
 // unresolvedPath 주어지면 실행 끝에 최종 미해결(summary.retryRows)을 그 JSON 파일에 저장.
-async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null }) {
+async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null, dyRedirects = null }) {
   const emit = typeof log === 'function' ? log : () => {};
   const summary = {
     hospitals: 0,
@@ -349,6 +431,16 @@ async function run({ config, log, resume = false, journal = null, control = null
     stopped: false,
     blocked: false, // 게스트 스티키 차단으로 중단됐는지
     lastDouyinUrl: lastDouyinUrl || null, // 마지막 성공 도우인 게시물 URL(성공 없으면 입력값 유지)
+    // 1.9.16: 도우인 리다이렉트(jingxuan) 이력 — postId → { n, days:[YYYY-MM-DD...] }. main이 state.json에 보존.
+    // 실측(9/4~9/6 5회 실행): 리다이렉트 369건 중 209건이 2회 이상 반복, 다른 실행에서 정상이었던 건 22건(6%).
+    // → 게시물에 붙는 상태(삭제·비공개)가 대부분. 서로 다른 3일에 반복되면 삭제로 확정, 그 전엔 확인불가.
+    dyRedirects: (dyRedirects && typeof dyRedirects === 'object') ? dyRedirects : {},
+    dyRedirectDeleted: 0, // 3일 반복으로 삭제 확정한 수
+    xhsRotatePending: false, // 1.9.16: 25건 도달했으나 시간당 상한으로 교체 대기 중
+    xhsCapReadyAt: 0,
+    xhsDeferred: [], // 1.9.16: 교체 대기 중 이월된 샤오홍슈 행
+    xhsCarried: 0,
+    dyRetrySkipped: 0, // 이전 실행에서도 리다이렉트였던 게시물 — 재시도 생략 수
     // 1.9.14: 도우인 퍼즐은 '차단'이 아니라 '사람 확인 요청' — 세션을 차단 처리하지 않는다.
     douyinPaused: false, // 퍼즐 대기 중(도우인 행은 이월, 샤오홍슈는 계속)
     douyinDeferred: [], // 퍼즐 대기로 이월된 도우인 행 [{spreadsheetId,tab,r,hospName}] — 실행 말미에 재방문
@@ -594,6 +686,7 @@ async function run({ config, log, resume = false, journal = null, control = null
       emit(`타겟 재시도 모드 — 실패 행 ${retryList.length}개만 처리.`);
       summary.retryRows = retryList.slice();
       await finalSweep({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
+      await xhsDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
       await douyinDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
     } else {
     let monthIdx = 0;
@@ -663,6 +756,8 @@ async function run({ config, log, resume = false, journal = null, control = null
       }
     }
     // (자동 최종 스윕 없음 — 규칙 C: 튕김은 행 단위로 즉시 판정. 재시도 큐 미사용)
+    // 1.9.16: 세션 교체 대기로 이월된 샤오홍슈 행 — 교체 가능해지면 재방문. 도우인 이월보다 먼저(퍼즐 대기는 무기한이므로).
+    await xhsDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
     // 1.9.14: 퍼즐로 이월된 도우인 행 — 퍼즐이 풀릴 때까지 기다렸다가 재방문(정지 전까지).
     await douyinDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
     }
@@ -693,10 +788,20 @@ async function run({ config, log, resume = false, journal = null, control = null
 
   // 1.9.14: 퍼즐 미해결로 남은 이월 행 — 시트엔 아무것도 안 썼으므로(미수집 상태) 다음 '미완성만' 실행이 집어간다.
   summary.douyinCarried = (summary.douyinDeferred || []).length;
+  summary.xhsCarried = (summary.xhsDeferred || []).length;
+  if (summary.xhsCarried) emit(`샤오홍슈 이월 ${summary.xhsCarried}행 미처리(정지) — 다음 실행(미완성만)에서 수집됩니다.`);
   if (summary.douyinCarried) {
     emit(`도우인 이월 ${summary.douyinCarried}행 미처리(퍼즐 미해결/정지) — 다음 실행(미완성만)에서 수집됩니다.`);
   }
-  if (summary.dyPuzzles) emit(`도우인 퍼즐 ${summary.dyPuzzles}회 · 확인불가 ${summary.dyUnverified}행 · 최근수집 건너뜀 ${summary.dySkippedFresh}행`);
+  if (summary.dyPuzzles || summary.dyRedirectCount) emit(`도우인 퍼즐 ${summary.dyPuzzles}회 · 확인불가 ${summary.dyUnverified}행 · 최근수집 건너뜀 ${summary.dySkippedFresh}행 · 리다이렉트 ${summary.dyRedirectCount || 0}(재시도 생략 ${summary.dyRetrySkipped}, 3일 반복 삭제 ${summary.dyRedirectDeleted})`);
+  // 1.9.16: 리다이렉트 이력 정리 — 60일 넘게 안 본 항목 제거(state.json 비대 방지)
+  try {
+    const cutoff = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
+    for (const [k, v] of Object.entries(summary.dyRedirects)) {
+      const last = v && v.days && v.days.length ? v.days[v.days.length - 1] : '';
+      if (!last || last < cutoff) delete summary.dyRedirects[k];
+    }
+  } catch (_) { /* 정리 실패 무시 */ }
 
   if (stopped) {
     summary.stopped = true;
@@ -980,9 +1085,21 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // 방문·신원교체 낭비 없이 확인불가로 종결(삭제 아님, 규칙 C 대상 아님).
   if (!C.isDouyin(url) && !C.isXhsPost(url)) {
     // 1.9.15: 담당자가 고쳐야 하는 문제 → '링크오류'로 명시(종전엔 로그만 남기고 빈칸)
+    // 1.9.16: 사유 세분화 — 실측: 온리프·데이뷰 기자단에 /404 에러 페이지 주소가 그대로 붙어 있었음
+    const prob = C.xhsLinkProblem(url);
+    const reason = prob === 'error_page' ? '에러 페이지 주소가 기재됨(공유 링크 재복사)'
+      : prob === 'profile' ? '프로필 링크(게시물 링크 재복사)'
+      : '게시물 아닌 링크(공유 링크 재복사)';
     summary.linkErrors++;
-    emit(`    [링크오류] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 게시물 아닌 링크(프로필 등)`);
-    await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: '게시물 아닌 링크(프로필 등)' });
+    emit(`    [링크오류] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — ${reason}`);
+    await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason });
+    return;
+  }
+  // 1.9.16: 도우인 프로필/계정 링크(게시물 ID 없음)는 방문해도 못 읽는다(실측: 매 실행 확인불가 2회 방문) → 링크오류.
+  if (C.isDouyin(url) && C.douyinLinkProblem(url) === 'no_post_id') {
+    summary.linkErrors++;
+    emit(`    [링크오류] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — 도우인 게시물 ID 없음(프로필/계정 링크)`);
+    await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason: '도우인 게시물 ID 없음(게시물 링크 재복사)' });
     return;
   }
   // 1.9.15: xsec_token 없는 게시물 링크 — 어떤 세션에서도 300031(실측). 방문 없이 링크오류 종결(요청 절약).
@@ -1012,6 +1129,8 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
   // 1.9.14: 퍼즐 대기 중이면 도우인 행은 이월(창의 퍼즐이 사라졌으면 즉시 재개). 시트 쓰기 없음.
   if (isDy && !(await douyinPausedGate({ wins, summary, emit, notify, spreadsheetId, tab, r, hospName, pid, url }))) return;
+  // 1.9.16: 샤오홍슈 세션 교체 대기 중이면 이월(시간이 됐으면 여기서 교체하고 진행).
+  if (!isDy && !(await xhsRotateGate({ wins, summary, emit, control, spreadsheetId, tab, r, hospName, pid, url }))) return;
 
   // 창이 닫혀 있으면 ensure*()가 새 창을 만들어 계속 — 세션은 파티션에 있어 유지됨.
   // 규칙 2: 도우인 → 도우인 전용 창으로 수집 (dead 판정 없음)
@@ -1049,14 +1168,29 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // 도우인 삭제판정 불신 정책에 따라 삭제날짜도 찍지 않는다(로그로만 의심 표시). 차단 아님.
   if (isDy && result.kind === 'redirected') {
     // 1.9.13: 실측 — 세션 첫 접속은 정상 게시물도 /jingxuan?modal_id=(남의 영상)으로 1회 튕긴다. 1회 재시도.
-    emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 리다이렉트 — 1회 재시도`);
-    await C.humanSleep();
-    summary.dySessionReqs++;
-    result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
+    // 1.9.16: 이전 실행(다른 날)에도 리다이렉트였던 게시물은 세션 초반이 아니면 재시도 생략(요청 절약 — 실행당 ~180건).
+    const prev = summary.dyRedirects[pid];
+    const knownBad = prev && prev.days && prev.days.length && prev.days[prev.days.length - 1] !== today;
+    if (knownBad && (summary.dySessionReqs || 0) > 3) {
+      summary.dyRetrySkipped++;
+    } else {
+      emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 리다이렉트 — 1회 재시도`);
+      await C.humanSleep();
+      summary.dySessionReqs++;
+      result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
+    }
   }
   if (isDy && result.kind === 'redirected') {
-    summary.dyRedirects = (summary.dyRedirects || 0) + 1;
-    emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인이 다른 페이지로 이동(게시물 소실 추정) — 수치 기록 안 함`);
+    summary.dyRedirectCount = (summary.dyRedirectCount || 0) + 1;
+    const rec = noteDyRedirect(summary, pid, today);
+    if (rec.days.length >= 3) {
+      summary.dyRedirectDeleted++;
+      emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 리다이렉트 ${rec.days.length}일 반복(${rec.days.slice(-3).join(',')}) → 삭제(수치 유지)`);
+      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+      return;
+    }
+    emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인이 다른 페이지로 이동(게시물 소실 추정, ${rec.days.length}일째) — 수치 기록 안 함`);
+    await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `도우인 리다이렉트(삭제 추정 ${rec.days.length}일째)` });
     return;
   }
 
@@ -1084,8 +1218,10 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     }
     if (result.kind === 'redirected') {
       // 퍼즐 해결 후 재수집이 남의 페이지로 튕김 → 위와 같은 의심삭제 처리(수치·삭제날짜 기록 없음).
-      summary.dyRedirects = (summary.dyRedirects || 0) + 1;
-      emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인이 다른 페이지로 이동(게시물 소실 추정) — 수치 기록 안 함`);
+      summary.dyRedirectCount = (summary.dyRedirectCount || 0) + 1;
+      const rec2 = noteDyRedirect(summary, pid, today);
+      emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 퍼즐 해결 후 재수집이 다른 페이지로 이동(게시물 소실 추정, ${rec2.days.length}일째) — 수치 기록 안 함`);
+      await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `도우인 리다이렉트(삭제 추정 ${rec2.days.length}일째)` });
       return;
     }
     if (result.kind !== 'ok') {
@@ -1100,14 +1236,16 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
           return;
         }
         summary.dyUnverified++;
-        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode });
-        emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 수치 못 읽음(2회) — 수치 유지`);
+        let where = '';
+        try { where = result.finalUrl ? new URL(result.finalUrl).pathname.slice(0, 40) : ''; } catch (_) { where = ''; }
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `도우인 수치 못 읽음${where ? ' ' + where : ''}` });
+        emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 수치 못 읽음(2회)${where ? ' 최종경로 ' + where : ''} — 수치 유지`);
         return;
       }
     }
   }
-  // 도우인 수집 성공 — 다음 실행 프리플라이트용 마지막 성공 URL 기록.
-  if (isDy) summary.lastDouyinUrl = url;
+  // 도우인 수집 성공 — 다음 실행 프리플라이트용 마지막 성공 URL 기록. 1.9.16: 리다이렉트 이력도 삭제(재시도 경유 포함)
+  if (isDy) { summary.lastDouyinUrl = url; forgetDyRedirect(summary, pid); }
 
   // 1.9.13 판정 트리 — 샤오홍슈 비-ok 결과를 3층으로 분리. 세션 교체는 여기서 최대 1회(세션 한도 확정 시).
   //   dead      → 삭제(계정정지 포함). 재시도·교체 없음.

@@ -52,9 +52,12 @@ function statePath() {
 function loadState() {
   try {
     const s = JSON.parse(fs.readFileSync(statePath(), 'utf8'));
-    return { lastDouyinUrl: s && s.lastDouyinUrl ? s.lastDouyinUrl : null };
+    return {
+      lastDouyinUrl: s && s.lastDouyinUrl ? s.lastDouyinUrl : null,
+      dyRedirects: (s && s.dyRedirects && typeof s.dyRedirects === 'object') ? s.dyRedirects : {}, // 1.9.16
+    };
   } catch (e) {
-    return { lastDouyinUrl: null };
+    return { lastDouyinUrl: null, dyRedirects: {} };
   }
 }
 
@@ -266,20 +269,23 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     startStatusReporter(cfg, runMode); // 1.9.0: 외부 상태 공유(설정 시)
     const summary = await runner.run({
       config: cfg, log: sendLog, resume, journal, control: currentControl, only, onlyTabs, runMode,
-      notify, lastDouyinUrl: loadState().lastDouyinUrl,
+      notify, lastDouyinUrl: loadState().lastDouyinUrl, dyRedirects: loadState().dyRedirects || {},
     });
-    // 도우인 마지막 URL을 상태에 반영(다음 실행에 재사용).
+    // 도우인 마지막 URL을 상태에 반영(다음 실행에 재사용). 1.9.16: 리다이렉트 이력도 보존.
     if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
+    saveState({ dyRedirects: summary.dyRedirects || {} });
     const resumeTag = resume ? ' (이어서 진행)' : '';
     const stopTag = summary.stopped ? ' (정지됨)' : '';
     // 1.9.14: 도우인 퍼즐은 차단이 아님 — 퍼즐 횟수·이월(미처리)·확인불가·건너뜀을 표시.
     const douyinTag = (summary.dyPuzzles > 0 ? ` · 도우인 퍼즐 ${summary.dyPuzzles}회` : '')
       + (summary.douyinCarried > 0 ? ` · 도우인 이월 ${summary.douyinCarried}행` : '')
+      + (summary.xhsCarried > 0 ? ` · 샤오홍슈 이월 ${summary.xhsCarried}행` : '') // 1.9.16
       + (summary.dyUnverified > 0 ? ` · 도우인 확인불가 ${summary.dyUnverified}` : '')
       + (summary.dySkippedFresh > 0 ? ` · 도우인 건너뜀 ${summary.dySkippedFresh}` : '');
     const offTag = summary.offTarget > 0 ? ` · 대상외 ${summary.offTarget}` : '';
     const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
-    const dyTag = summary.dyRedirects > 0 ? ` · 도우인 의심삭제 ${summary.dyRedirects}` : '';
+    const dyTag = (summary.dyRedirectCount > 0 ? ` · 도우인 의심삭제 ${summary.dyRedirectCount}` : '')
+      + (summary.dyRedirectDeleted > 0 ? `(3일 반복 삭제 ${summary.dyRedirectDeleted})` : ''); // 1.9.16
     // 1.9.11: 차단 중단이면 완료로 위장하지 않는다 — 미수집 병원 수를 명시.
     const blockTag = summary.blocked ? ` · 미수집 병원 ${summary.unvisited || 0}곳` : '';
     const loginTag = (summary.loginWalls > 0 ? ` · 로그인필요 ${summary.loginWalls}` : '') // 1.9.13
@@ -380,8 +386,10 @@ async function executeQueue() {
         const summary = await runner.run({
           config: cfg, log: sendLog, resume: false, journal: null, control: currentControl,
           only: null, onlyTabs: null, runMode, notify, lastDouyinUrl: loadState().lastDouyinUrl, // 1.9.14: 큐에서도 퍼즐 알림
+          dyRedirects: loadState().dyRedirects || {},
         });
         if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
+        saveState({ dyRedirects: summary.dyRedirects || {} });
         const undelTag = summary.undeleted > 0 ? ` · 삭제복구 ${summary.undeleted}` : '';
         // 1.9.11: 차단으로 중단된 작업은 "완료"로 넘기지 않는다 — 미수집 명시 + 큐 보류.
         // (차단이 지속되는 상태에서 다음 작업을 이어봐야 또 막혀 헛돈다.)

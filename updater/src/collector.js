@@ -273,12 +273,47 @@ function normalizeDouyinUrl(url) {
 function douyinPostId(url) {
   try {
     const u = new URL(url);
-    const m = u.pathname.match(/\/(?:note|video)\/(\d+)/);
+    // 1.9.16: 도우인 게시물 ID는 19자리 내외 — '30' 같은 값은 ID가 아니다(실측: 확인불가로 헛방문 2회)
+    const m = u.pathname.match(/\/(?:note|video)\/(\d{15,20})(?:\/|$)/);
     if (m) return m[1];
     const mid = u.searchParams.get('modal_id');
-    if (mid && /^\d+$/.test(mid)) return mid;
+    if (mid && /^\d{15,20}$/.test(mid)) return mid;
   } catch (e) { /* 무시 */ }
   return null;
+}
+
+// 1.9.16: 방문 전에 판정 가능한 도우인 링크 문제. null이면 정상 후보.
+//  'no_post_id' — /user/<sec_uid>(프로필)만 있거나 modal_id가 게시물 ID 형식이 아님. v.douyin.com 단축은 제외.
+function douyinLinkProblem(url) {
+  try {
+    const u = new URL(String(url || '').trim().split(/\s/)[0]);
+    const host = u.hostname.replace(/^www\./, '').toLowerCase();
+    if (host === 'v.douyin.com') return null;
+    if (!/(^|\.)douyin\.com$/.test(host)) return null;
+    if (douyinPostId(u.href)) return null;
+    return 'no_post_id';
+  } catch (e) {
+    return null;
+  }
+}
+
+// 1.9.16: 방문 전에 판정 가능한 샤오홍슈 링크 문제(사유 문자열). null이면 게시물 링크.
+//  'error_page' — /404·/login·/website-login 주소가 시트에 붙음(에러 페이지를 복사한 것)
+//  'profile'    — /user/profile/<uid> 프로필 링크
+//  'no_note_id' — 노트 ID를 못 뽑는 그 밖의 주소
+function xhsLinkProblem(url) {
+  try {
+    const u = new URL(String(url || ''));
+    const host = u.hostname.replace(/^www\./, '').toLowerCase();
+    if (/^(.+\.)?xhslink\.(com|cn)$/.test(host)) return null;
+    if (!/xiaohongshu\.com$|rednote\.com$/.test(host)) return null;
+    if (/^\/(404|login|website-login)(\/|$|\?)/.test(u.pathname)) return 'error_page';
+    if (xhsNoteId(u.href)) return null;
+    if (/^\/user\/profile\//.test(u.pathname)) return 'profile';
+    return 'no_note_id';
+  } catch (e) {
+    return null;
+  }
 }
 
 // rednote.com은 샤오홍슈 해외 도메인 — 같은 백엔드·같은 게시물 ID·같은 xsec_token(실측 확인:
@@ -598,8 +633,10 @@ async function collectDouyinPost(win, url) {
       };
     }
   }
-  // digg 셀렉터가 끝까지 안 나타남 → 판정 불가
-  return { kind: 'unknown' };
+  // digg 셀렉터가 끝까지 안 나타남 → 판정 불가. 1.9.16: 진단용 최종 경로 동봉
+  let fin = '';
+  try { fin = win.webContents.getURL() || ''; } catch (e) { /* 무시 */ }
+  return { kind: 'unknown', finalUrl: fin };
 }
 
 // 샤오홍슈 작성자 프로필 방문 → {redId, fans} 또는 null.
@@ -747,6 +784,8 @@ module.exports = {
   CANARY_URLS,
   classifyXhsNoinfo,
   xhsTokenMissing,
+  xhsLinkProblem,
+  douyinLinkProblem,
   xhsNoteId,
   rand,
   setPacing,
@@ -809,7 +848,16 @@ if (require.main === module) {
   // douyinPostId: note/video/modal_id에서 ID 추출, 단축링크는 null
   assert.strictEqual(douyinPostId('https://www.douyin.com/note/7669771935747790278'), '7669771935747790278');
   assert.strictEqual(douyinPostId('https://www.douyin.com/video/7649290952070478543'), '7649290952070478543');
-  assert.strictEqual(douyinPostId('https://www.douyin.com/user/self?modal_id=764943&showTab=post'), '764943');
+  assert.strictEqual(douyinPostId('https://www.douyin.com/user/self?modal_id=7649290952070478543&showTab=post'), '7649290952070478543');
+  assert.strictEqual(douyinPostId('https://www.douyin.com/user/self?modal_id=30'), null); // 1.9.16
+  assert.strictEqual(douyinLinkProblem('https://www.douyin.com/user/MS4wLjABAAAAozGiRpCWSmdXNXt6YbveMDaIOOGq'), 'no_post_id');
+  assert.strictEqual(douyinLinkProblem('https://www.douyin.com/user/self?modal_id=30'), 'no_post_id');
+  assert.strictEqual(douyinLinkProblem('https://www.douyin.com/video/7649290952070478543'), null);
+  assert.strictEqual(douyinLinkProblem('https://v.douyin.com/abc123/'), null);
+  assert.strictEqual(xhsLinkProblem('https://www.xiaohongshu.com/404?source=note&errorCode=-510001'), 'error_page');
+  assert.strictEqual(xhsLinkProblem('https://www.xiaohongshu.com/user/profile/5ae5b0a74eacab2e4c991e95'), 'profile');
+  assert.strictEqual(xhsLinkProblem('https://www.xiaohongshu.com/explore/6a73020a0000000028000911?xsec_token=a=&xsec_source=x'), null);
+  assert.strictEqual(xhsLinkProblem('http://xhslink.cn/o/abc'), null);
   assert.strictEqual(douyinPostId('https://v.douyin.com/iAbCdEf/'), null);
   assert.strictEqual(douyinPostId('not a url'), null);
 
