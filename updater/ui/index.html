@@ -415,6 +415,50 @@
           </div>
           <div class="hint">마스터·병원 시트 모두에 위 이메일을 편집자로 공유하세요. 변경 즉시 저장됩니다.</div>
         </section>
+
+        <!-- 2.0.0: DB 연동 (테스트 단계) -->
+        <section>
+          <div class="row" style="margin-bottom:8px">
+            <strong>DB 연동 <span class="path">(테스트 단계)</span></strong>
+          </div>
+          <div class="hint" style="margin-top:0; margin-bottom:12px">
+            수집 결과를 시트와 <b>별도로</b> 서버에 보냅니다. 시트 기록 방식은 바뀌지 않고,
+            전송이 실패해도 수집 결과는 로컬 outbox에 남아 사라지지 않습니다.
+            서버 담당자에게 수신 주소와 전용 토큰을 받은 뒤에만 켜세요.
+          </div>
+          <div class="row">
+            <label class="lbl" for="dbSyncEnabled">전송</label>
+            <label class="switch"><input type="checkbox" id="dbSyncEnabled" /> 서버로 함께 보내기</label>
+            <label class="switch"><input type="checkbox" id="ingestDryRun" /> 모의 전송(실제로 안 보냄)</label>
+          </div>
+          <div class="row">
+            <label class="lbl" for="ingestBaseUrl">수신 주소</label>
+            <input type="text" id="ingestBaseUrl" placeholder="https://... (서버 담당자가 알려준 기본 주소)" style="max-width:340px" />
+            <button id="ingestJobsBtn">작업 목록 갱신</button>
+          </div>
+          <div class="row">
+            <label class="lbl" for="ingestToken">토큰</label>
+            <input type="password" id="ingestToken" placeholder="설치별 전용 토큰 (저장 후 화면에 다시 표시되지 않음)" style="max-width:280px" />
+            <button id="ingestTokenSaveBtn">저장</button>
+            <button id="ingestTokenClearBtn">삭제</button>
+          </div>
+          <div class="row">
+            <label class="lbl"></label>
+            <span class="path" id="ingestTokenState">토큰 없음</span>
+          </div>
+          <div class="row">
+            <label class="lbl">상태</label>
+            <span class="path" id="ingestCounts">미전송 0 · 보류 0 · 전송완료 0</span>
+            <button id="ingestFlushBtn">지금 전송</button>
+            <button id="ingestHoldBtn">보류 재시도</button>
+            <button id="ingestFolderBtn">보관함 열기</button>
+          </div>
+          <div class="row" id="ingestHaltRow" style="display:none">
+            <label class="lbl"></label>
+            <span class="path" id="ingestHalt" style="color:#c0392b"></span>
+          </div>
+          <div class="hint">토큰은 OS 보안 저장소에만 저장되며 화면·로그·파일 어디에도 원문이 남지 않습니다.</div>
+        </section>
       </div>
 
       <!-- 관리 사이트 탭 -->
@@ -531,6 +575,11 @@
         fillHourSelect('slackHourEnd', cfg.slackHourEnd != null ? cfg.slackHourEnd : 19);
         $('slackStepPct').value = String(cfg.slackStepPct || 10);
         $('dashboardUrl').value = cfg.dashboardUrl || '';
+        // 2.0.0: DB 연동
+        $('dbSyncEnabled').checked = !!cfg.dbSyncEnabled;
+        $('ingestDryRun').checked = !!cfg.ingestDryRun;
+        $('ingestBaseUrl').value = cfg.ingestBaseUrl || '';
+        refreshIngest();
         $('curVerLabel').textContent = cfg.appVersion ? '현재 v' + cfg.appVersion : '';
         syncRunEnabled();
       }
@@ -633,6 +682,92 @@
       $('slackStepPct').addEventListener('change', (e) =>
         window.api.saveConfig({ slackStepPct: parseInt(e.target.value, 10) })
       );
+
+      // ── 2.0.0: DB 연동 ──
+      // 화면에는 건수·지문만 표시한다. 토큰 원문은 저장 후 어떤 경로로도 되돌아오지 않는다.
+      function renderIngest(st) {
+        if (!st) return;
+        const c = st.counts || { pending: 0, hold: 0, sent: 0, waiting: 0 };
+        const waitTag = c.waiting > 0 ? ' (재시도 대기 ' + c.waiting + ')' : '';
+        $('ingestCounts').textContent =
+          '미전송 ' + (c.pending || 0) + waitTag + ' · 보류 ' + (c.hold || 0) + ' · 전송완료 ' + (c.sent || 0)
+          + (st.jobs ? ' · 매칭목록 ' + st.jobs + '건' : '');
+        const t = st.token || {};
+        $('ingestTokenState').textContent = t.present
+          ? ('저장됨 · 지문 ' + t.fingerprint + (t.fromEnv ? ' (환경변수)' : ''))
+          : (t.encryptionAvailable ? '토큰 없음' : '토큰 없음 · 이 PC에서 OS 보안 저장소를 쓸 수 없어 저장이 거부됩니다');
+        const halted = st.halted || '';
+        $('ingestHaltRow').style.display = halted ? '' : 'none';
+        $('ingestHalt').textContent = halted ? ('전송 중단됨: ' + halted) : '';
+      }
+      async function refreshIngest() {
+        try {
+          const r = await window.api.ingestStatus();
+          if (r && r.ok) renderIngest({ ...(r.status || {}), token: r.token });
+        } catch (e) { /* 무시 */ }
+      }
+      window.api.onIngestState((st) => renderIngest(st));
+
+      $('dbSyncEnabled').addEventListener('change', async (e) => {
+        const on = !!e.target.checked;
+        if (on && !String($('ingestBaseUrl').value || '').trim()) {
+          alert('먼저 서버 담당자가 알려준 수신 주소를 입력하세요. 주소가 없으면 outbox에만 쌓입니다.');
+        }
+        await window.api.saveConfig({ dbSyncEnabled: on });
+        refreshIngest();
+      });
+      $('ingestDryRun').addEventListener('change', (e) =>
+        window.api.saveConfig({ ingestDryRun: !!e.target.checked })
+      );
+      $('ingestBaseUrl').addEventListener('change', (e) => {
+        const v = String(e.target.value || '').trim().replace(/\/+$/, '');
+        if (v && !/^https:\/\//i.test(v) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(v)) {
+          alert('수신 주소는 https:// 여야 합니다(로컬 테스트 서버만 예외).');
+          e.target.value = '';
+          window.api.saveConfig({ ingestBaseUrl: '' });
+          return;
+        }
+        e.target.value = v;
+        window.api.saveConfig({ ingestBaseUrl: v });
+      });
+      $('ingestTokenSaveBtn').addEventListener('click', async () => {
+        const v = String($('ingestToken').value || '').trim();
+        if (!v) { alert('토큰을 붙여넣은 뒤 저장하세요.'); return; }
+        const r = await window.api.ingestSetToken(v);
+        $('ingestToken').value = '';   // 화면에 남기지 않는다
+        if (!r || !r.ok) alert('저장하지 못했습니다: ' + ((r && r.reason) || '알 수 없는 오류'));
+        refreshIngest();
+      });
+      $('ingestTokenClearBtn').addEventListener('click', async () => {
+        if (!confirm('저장된 토큰을 삭제할까요? 전송이 멈춥니다.')) return;
+        await window.api.ingestClearToken();
+        refreshIngest();
+      });
+      $('ingestJobsBtn').addEventListener('click', async () => {
+        $('ingestJobsBtn').disabled = true;
+        try {
+          const r = await window.api.ingestRefreshJobs();
+          if (!r || !r.ok) alert('작업 목록을 가져오지 못했습니다: ' + ((r && r.error) || '알 수 없는 오류'));
+        } finally { $('ingestJobsBtn').disabled = false; refreshIngest(); }
+      });
+      $('ingestFlushBtn').addEventListener('click', async () => {
+        $('ingestFlushBtn').disabled = true;
+        try {
+          const r = await window.api.ingestFlush();
+          if (!r || !r.ok) alert('전송하지 못했습니다: ' + ((r && r.error) || '알 수 없는 오류'));
+        } finally { $('ingestFlushBtn').disabled = false; refreshIngest(); }
+      });
+      $('ingestHoldBtn').addEventListener('click', async () => {
+        const h = await window.api.ingestHolds();
+        const list = (h && h.holds) || [];
+        if (!list.length) { alert('보류된 건이 없습니다.'); return; }
+        const desc = list.map((x) => '· ' + x.code + ' ' + x.count + '건 — ' + (x.sample || '')).join('\n');
+        if (!confirm('아래 보류 건을 다시 전송 대기로 되돌릴까요?\n\n' + desc
+          + '\n\n서버 쪽 원인(매칭·권한 등)이 해결되지 않았다면 같은 사유로 다시 보류됩니다.')) return;
+        await window.api.ingestReleaseHold(null);
+        refreshIngest();
+      });
+      $('ingestFolderBtn').addEventListener('click', () => window.api.ingestOpenFolder());
 
       // 1.9.0: 상태 공유 시트 저장(URL 붙여넣기 → /d/<ID> 추출)
       $('statusSheetId').addEventListener('change', (e) => {

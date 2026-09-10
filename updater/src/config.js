@@ -33,6 +33,15 @@ const DEFAULTS = {
   slackStepPct: 10,
   // 1.9.4: 슬랙 알림 끝에 붙일 대시보드 주소(Vercel). 비면 링크 줄 생략.
   dashboardUrl: '',
+  // 2.0.0: LABL DB 연동(테스트 단계). 기본 꺼짐 — 켜기 전까지 1.9.16과 동작이 완전히 같다.
+  //  · dbSyncEnabled: 관측 이벤트를 만들고 서버로 보낼지. false면 outbox조차 만들지 않는다.
+  //  · ingestBaseUrl: 서버 담당자가 확정해 주는 수신 API 주소(LABL_INGEST_BASE_URL).
+  //    Vercel Preview처럼 접근 보호가 걸린 주소를 그대로 넣으면 안 된다 — 수집 전용 경로를 받아 넣는다.
+  //  · ingestDryRun: true면 관측을 outbox에 쌓기만 하고 실제 전송은 하지 않는다(연결 전 리허설용).
+  //  · 토큰은 여기 두지 않는다. OS 보안 저장소(src/ingest-token.js)에 따로 보관한다.
+  dbSyncEnabled: false,
+  ingestBaseUrl: '',
+  ingestDryRun: false,
   // 1.9.14: 도우인 재방문 간격. 전체 실행에서 도우인 행은 (a) 수집상태가 비었거나 실패 표시이거나
   //  (b) 게시일이 douyinRecentDays일 이내이거나 (c) 마지막 성공 수집이 douyinRefreshDays일 이전일 때만
   //  방문한다. 그 외(최근에 성공 수집한 오래된 게시물)는 이전 스탬프를 유지하고 건너뛴다 → 요청량·퍼즐 감소.

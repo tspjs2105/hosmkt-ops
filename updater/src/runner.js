@@ -6,6 +6,48 @@
 const S = require('./sheets');
 const C = require('./collector');
 
+// ── 2.0.0: DB 연동(관측 방출) ──────────────────────────────────────────────
+// 수집 엔진과 시트 저장은 그대로 두고, 판정이 끝난 지점에서 '관측 이벤트'만 별도로 흘려보낸다.
+// 이 경로는 절대 수집을 막지 않는다: sink가 없거나 토글이 꺼져 있으면 전부 no-op이고,
+// 예외는 여기서 삼킨다(서버 문제로 시트 저장·수집 결과를 잃지 않게).
+let activeSink = null;
+
+// 지금 처리 중인 행의 관측 컨텍스트. processRow는 행 루프·재시도 모두 await로 순차 실행되므로
+// 모듈 하나에 담아도 행끼리 섞이지 않는다(판정 분기 20곳에 인자를 늘리는 대신 여기서 공유).
+let obsCtx = null;
+
+// 시트 gid 캐시: source(진단용)에 sheet_id를 넣기 위해 병원 단위로 한 번 채운다.
+const gidCache = new Map(); // `${spreadsheetId}|${tab}` → sheetId(gid)
+
+function setObsCtx(ctx) { obsCtx = ctx; }
+
+// 관측 1건 방출. kind: 'ok'|'deleted'|'login_required'|'blocked'|'link_error'|'unverified'
+function noteObs(kind, opts) {
+  if (!activeSink || !obsCtx) return;
+  try {
+    activeSink.observe({
+      runId: obsCtx.runId,
+      platform: obsCtx.platform,
+      postId: obsCtx.postId,
+      kind,
+      metrics: (opts && opts.metrics) || null,
+      platformEvidence: !!(opts && opts.platformEvidence),
+      detail: (opts && opts.detail) || null,
+      source: obsCtx.source,
+      sheetTitle: obsCtx.tab,
+    });
+  } catch (e) { /* 관측 실패가 수집을 멈추면 안 된다 */ }
+}
+
+// 모아둔 관측을 서버로 내보낸다. 실패해도 outbox에 남으므로 여기서는 조용히 넘어간다.
+async function flushObs(emit, quick) {
+  if (!activeSink) return;
+  try {
+    const r = await activeSink.flush(quick ? { quick: true, maxBatches: 3 } : undefined);
+    if (r && r.sent) emit(`DB 연동: ${r.sent}건 전송 완료 (대기 ${r.counts ? r.counts.pending : '?'} · 보류 ${r.counts ? r.counts.hold : '?'})`);
+  } catch (e) { /* 전송 실패는 outbox가 보존 */ }
+}
+
 // 게스트 예방적 신원 회전: N게시물마다 새 세션(빈 쿠키 컨텍스트)+UA로 갈아 세션 한도를 미리 푼다.
 // 1.9.12: 통제 실험 확증 — 차단은 세션(쿠키) 단위 누적 요청 수 기준이며 한도는 세션당 ~33건
 // (404 응답도 포함). 시간 경과·요청 간격·URL 형식·시간대는 변수가 아니고, 새 쿠키 컨텍스트로만
@@ -204,7 +246,9 @@ async function waitDouyinPuzzle(win, { emit, notify, control, timeoutMs }) {
 
 // 1.9.14: 수집상태 '확인불가 YYYY-MM-DD HH:mm' — 도우인 퍼즐 아닌 실패 2회(수치 못 읽음). 수치 유지.
 // 종전엔 '차단'으로 찍어 삭제·차단 집계를 오염시켰다(실제로는 대부분 느린 로드/셀렉터 미출현).
-async function stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail = '' }) {
+async function stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail = '', obsKind = 'unverified' }) {
+  // 2.0.0: 시트 기입 여부와 무관하게 '본 것'은 관측으로 남긴다(실패도 실패 관측으로 기록).
+  noteObs(obsKind, { detail });
   if (cols.collectedAt === -1) return;
   if (mode !== 'full') {
     const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
@@ -217,6 +261,7 @@ async function stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, 
 // 1.9.15: 수집상태 '링크오류 YYYY-MM-DD HH:mm 사유' — xsec_token 없음/무효(300031), 게시물 아닌 링크 등.
 // 담당자가 공유 링크를 다시 붙여야 풀리는 문제. 카나리·세션 교체 없음, 수치 유지.
 async function stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason = '' }) {
+  noteObs('link_error', { detail: reason });
   if (cols.collectedAt === -1) return;
   if (mode !== 'full') {
     const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
@@ -367,6 +412,7 @@ async function douyinDeferredPass(ctx) {
 
 // 1.9.13: 수집상태 '로그인필요 YYYY-MM-DD HH:mm' — 게시물 단위 로그인벽(세션 정상). 수치 유지.
 async function stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode }) {
+  noteObs('login_required', { detail: '게시물 로그인벽' });
   if (cols.collectedAt === -1) return;
   if (mode !== 'full') {
     const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
@@ -376,7 +422,10 @@ async function stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNu
 }
 
 // 삭제 확정 처리: 삭제날짜 열이 있고 비었으면 오늘 날짜 기입(수치는 유지). 공용.
-async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid }) {
+async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid, inferred = false }) {
+  // 2.0.0: 플랫폼이 명시한 404/소멸 신호로 판정한 삭제만 not_found로 올린다.
+  // 추정 삭제(도우인 리다이렉트 N일 반복 등)는 inferred=true로 표시 → 서버에는 실패 관측으로만 간다.
+  noteObs('deleted', { platformEvidence: !inferred, detail: inferred ? '추정 삭제(플랫폼 명시 신호 없음)' : '플랫폼 404/소멸 신호' });
   summary.deadRows++;
   // 1.9.15: 계정 단위 소멸 의심 보고용 — 아이디 열이 있으면 아이디, 없으면 첫 칸(구분: 계정1/계정2 등)으로 묶는다.
   try {
@@ -404,9 +453,15 @@ async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, toda
 // retryList=[{spreadsheetId,tab,r,hospName}...] 주어지면 병원 루프를 건너뛰고 그 행들만 재처리
 //   (전체 완주 후 저장한 '실패 행'만 타겟 재시도 — 이미 된 행 재스캔 방지).
 // unresolvedPath 주어지면 실행 끝에 최종 미해결(summary.retryRows)을 그 JSON 파일에 저장.
-async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null, dyRedirects = null }) {
+async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null, dyRedirects = null, sink = null }) {
   const emit = typeof log === 'function' ? log : () => {};
+  // 2.0.0: 실행 단위 ID — 이 실행에서 나온 모든 관측이 같은 run_id를 공유한다.
+  // activeSink는 아래 try 직전에 건다(사전 검증에서 throw하면 finally가 안 돌아 stale로 남는 것 방지).
+  activeSink = null;
+  obsCtx = null;
+  gidCache.clear();
   const summary = {
+    runId: require('crypto').randomUUID(),
     hospitals: 0,
     updatedCells: 0,
     newDeleted: 0,
@@ -652,6 +707,7 @@ async function run({ config, log, resume = false, journal = null, control = null
   }
 
   let stopped = false;
+  activeSink = sink || null; // 2.0.0: 여기서부터 finally가 반드시 해제한다
   try {
     // 도우인 시작 게이트: 지난 실행의 마지막 성공 도우인 URL을 열어 봇 퍼즐 벽인지 먼저 확인.
     // 퍼즐이면 창을 띄우고 사용자 해결을 최대 10분 대기(자동 풀이 없음). 미해결이면 도우인 차단 표시.
@@ -784,6 +840,17 @@ async function run({ config, log, resume = false, journal = null, control = null
         emit(`미해결 ${(summary.retryRows || []).length}행 저장: ${unresolvedPath}`);
       } catch (e) { emit(`미해결 저장 실패: ${e.message}`); }
     }
+    // 2.0.0: 남은 관측을 마지막으로 내보내고 상태를 요약에 싣는다. 못 보낸 건 outbox에 그대로 남는다.
+    await flushObs(emit);
+    if (activeSink) {
+      const st = activeSink.status();
+      summary.dbSync = st;
+      const c = st.counts || {};
+      emit(`DB 연동 요약: 관측 ${st.stats.observed} · 전송 ${st.stats.sent} · 미전송 ${c.pending || 0} · 보류 ${c.hold || 0}${st.halted ? ` · 중단(${st.halted})` : ''}`);
+      if (c.hold) emit(`  ⚠ 보류 ${c.hold}건 — 매칭/인증 확인 필요(자동 재시도하지 않음)`);
+    }
+    activeSink = null;
+    obsCtx = null;
   }
 
   // 1.9.14: 퍼즐 미해결로 남은 이월 행 — 시트엔 아무것도 안 썼으므로(미수집 상태) 다음 '미완성만' 실행이 집어간다.
@@ -846,7 +913,10 @@ async function processHospital({ sheets, wins, hosp, today, emit, summary, contr
 
   let tabs;
   try {
-    tabs = await S.getSheetTabs(sheets, spreadsheetId);
+    // 2.0.0: 제목과 gid를 한 번에 받아 gid 캐시를 채운다(관측 source의 sheet_id용). API 호출 수는 그대로.
+    const detailed = await S.getSheetTabsDetailed(sheets, spreadsheetId);
+    for (const d of detailed) gidCache.set(`${spreadsheetId}|${d.title}`, d.sheetId);
+    tabs = detailed.map((d) => d.title);
   } catch (err) {
     // 403 등 접근 실패 → 상위로
     if (err && err.code === 403) err.code = 403;
@@ -869,6 +939,7 @@ async function processHospital({ sheets, wins, hosp, today, emit, summary, contr
     if (!summary.douyinPaused && (!nextTab || !/도우인|douyin/i.test(nextTab))) wins.closeDouyin();
   }
   if (!summary.douyinPaused) wins.closeDouyin(); // 병원 종료 시에도 정리
+  await flushObs(emit, true); // 2.0.0: 병원 단위로 모아 전송(quick: 서버 불통이면 건너뜀, 실패해도 outbox 보존)
 }
 
 // 탭 grid 로딩 + 헤더/열 감지. 링크 탭이 아니면 null. (processTab·재시도 패스 공용)
@@ -1081,6 +1152,20 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
   const pid = C.postId(url);
 
+  // 2.0.0: 이 행의 관측 컨텍스트. 게시물 신원(노트ID/영상ID)이 없으면 sink가 알아서 관측을 만들지 않는다.
+  // source는 진단용이며, 서버는 이것으로 권한이나 게시물 신원을 판단하지 않는다(행 번호는 정렬로 바뀔 수 있음).
+  setObsCtx({
+    runId: summary.runId,
+    platform: C.isDouyin(url) ? 'douyin' : 'xiaohongshu',
+    postId: C.isDouyin(url) ? C.douyinPostId(url) : C.xhsNoteId(url),
+    tab,
+    source: {
+      spreadsheet_id: spreadsheetId,
+      sheet_id: gidCache.has(`${spreadsheetId}|${tab}`) ? gidCache.get(`${spreadsheetId}|${tab}`) : null,
+      row: rowNum,
+    },
+  });
+
   // 게시물 아닌 xhs 링크(프로필 /user/profile 등)는 수집 자체가 불가능한 대상 —
   // 방문·신원교체 낭비 없이 확인불가로 종결(삭제 아님, 규칙 C 대상 아님).
   if (!C.isDouyin(url) && !C.isXhsPost(url)) {
@@ -1186,7 +1271,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     if (rec.days.length >= 3) {
       summary.dyRedirectDeleted++;
       emit(`    [삭제판정] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 리다이렉트 ${rec.days.length}일 반복(${rec.days.slice(-3).join(',')}) → 삭제(수치 유지)`);
-      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid, inferred: true });
       return;
     }
     emit(`    [의심삭제] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인이 다른 페이지로 이동(게시물 소실 추정, ${rec.days.length}일째) — 수치 기록 안 함`);
@@ -1302,7 +1387,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       // login/none/unknown: 판정 보류 — 수치 유지, 확인불가
       summary.retryRows.push({ spreadsheetId, tab, r, hospName });
       emit(`    [확인불가] ${tag} 수치 유지 — website-login/error ${res.code || ''} + 카나리 ${c.status}`);
-      await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `website-login/error ${res.code || ''} 카나리 ${c.status}` });
+      await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `website-login/error ${res.code || ''} 카나리 ${c.status}`, obsKind: 'blocked' });
       return;
     }
 
@@ -1368,14 +1453,14 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
           // none/unknown — 카나리로 판정 불가. 중단하지 않고 확인불가로 종결.
           summary.retryRows.push({ spreadsheetId, tab, r, hospName });
           emit(`    [확인불가] ${tag} 수치 유지 — 새 세션 카나리 ${c2.status}(판정 불가)`);
-          await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `/login 새 세션 카나리 ${c2.status}` });
+          await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `/login 새 세션 카나리 ${c2.status}`, obsKind: 'blocked' });
           return;
         }
       } else {
         // none/unknown — 판정 보류
         summary.retryRows.push({ spreadsheetId, tab, r, hospName });
         emit(`    [확인불가] ${tag} 수치 유지 — /login + 카나리 ${c.status}(판정 불가)`);
-        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `/login 카나리 ${c.status}` });
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `/login 카나리 ${c.status}`, obsKind: 'blocked' });
         return;
       }
     }
@@ -1453,6 +1538,9 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
   // 규칙 4: 살아있음 → 라이브값으로 정정(감소 포함) (신원 교체로 얻은 res 사용)
   const live = { like: res.like, save: res.save, cmt: res.cmt };
+  // 2.0.0: 서버 관측은 '변경된 셀'이 아니라 수집 결과 전체다 — 값이 같아도 새 관측이다.
+  // 시트 쓰기(writeCells)보다 먼저 기록해, 시트 저장이 실패해도 수집 결과가 사라지지 않게 한다.
+  noteObs('ok', { metrics: { likes: live.like, saves: live.save, comments: live.cmt } });
   const targets = [
     { col: cols.like, val: live.like, name: '좋아요' },
     { col: cols.save, val: live.save, name: '저장' },

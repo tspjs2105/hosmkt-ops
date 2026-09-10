@@ -17,7 +17,7 @@ const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'
 
 // 페이지에서 interactInfo + 작성자(user) 추출하는 스크립트 (브리프의 검증된 스크립트).
 // interactInfo를 찾은 동일 note 객체의 .user에서 author를 뽑는다. user 없으면 author:null.
-const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var info=null,usr=null;if(nd){if(nd[id]&&nd[id].note){info=nd[id].note.interactInfo;usr=nd[id].note.user;}if(!info){for(var k in nd){if(nd[k]&&nd[k].note&&nd[k].note.interactInfo){info=nd[k].note.interactInfo;usr=nd[k].note.user;break;}}}}if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search};return {status:'ok',like:parseInt(info.likedCount||'0')||0,save:parseInt(info.collectedCount||'0')||0,cmt:parseInt(info.commentCount||'0')||0,author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var info=null,usr=null;if(nd){if(nd[id]&&nd[id].note){info=nd[id].note.interactInfo;usr=nd[id].note.user;}if(!info){for(var k in nd){if(nd[k]&&nd[k].note&&nd[k].note.interactInfo){info=nd[k].note.interactInfo;usr=nd[k].note.user;break;}}}}if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search};return {status:'ok',likeRaw:(info.likedCount==null?null:String(info.likedCount)),saveRaw:(info.collectedCount==null?null:String(info.collectedCount)),cmtRaw:(info.commentCount==null?null:String(info.commentCount)),author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
 
 // 샤오홍슈 프로필 페이지 — 小红书号(redId)/팔로워 추출.
 // userPageData / interactions가 Vue ref일 수 있어 _rawValue||value||자기자신 언랩 필수.
@@ -48,6 +48,15 @@ function parseCount(raw) {
   if (unit === '亿' || unit === '억') return Math.round(n * 100000000);
   if (unit === 'b' || unit === 'B') return Math.round(n * 1000000000);
   return Math.round(n);
+}
+
+// 2.0.0: 수치 원문 → 정수 또는 null.
+// parseCount와 다른 점은 '값이 없음'을 0으로 뭉개지 않는다는 것뿐이다.
+// null·undefined·빈 문자열 → null(미수집). 그 외에는 parseCount와 동일(만/억/k 환산).
+function parseCountOrNull(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (String(raw).trim() === '') return null;
+  return parseCount(raw);
 }
 
 // 도우인 페이지에서 좋아요/저장/댓글 raw textContent 추출.
@@ -557,7 +566,17 @@ function unknownDetail(res) {
 async function collectPost(win, url) {
   const res = await loadAndExtract(win, url);
   if (res && res.status === 'ok') {
-    return { kind: 'ok', like: res.like, save: res.save, cmt: res.cmt, author: res.author || null };
+    // 2.0.0: 페이지에서 받은 원문 문자열을 여기서 환산한다.
+    //  · 종전 parseInt는 '1.2만'을 1로 만들었다(실측 위험). parseCount가 万/亿/k 단위를 제대로 환산.
+    //  · 값 자체가 없으면 0이 아니라 null = 미수집. 시트는 null이면 기존 값을 유지하고,
+    //    서버로는 '수치 없음'으로 정직하게 올라간다(빈 값을 0으로 만들지 않는다).
+    return {
+      kind: 'ok',
+      like: parseCountOrNull(res.likeRaw),
+      save: parseCountOrNull(res.saveRaw),
+      cmt: parseCountOrNull(res.cmtRaw),
+      author: res.author || null,
+    };
   }
   // 1.9.13: 'dead' | 'exception'(code) | 'login' | 'unknown'
   return classifyXhsNoinfo(res);
@@ -624,11 +643,13 @@ async function collectDouyinPost(win, url) {
       } catch (e) {
         // 작성자 추출 실패는 수치 수집에 영향 없음 — author:null 유지
       }
+      // 2.0.0: 셀렉터가 아예 없어(null) 못 읽은 항목은 null — 0으로 만들지 않는다.
+      // 라벨만 있는 경우("赞"·"收藏" 등 숫자 없음)는 실측상 0이 맞으므로 parseCount가 0을 준다.
       return {
         kind: 'ok',
-        like: parseCount(res.like),
-        save: parseCount(res.save),
-        cmt: parseCount(res.cmt),
+        like: res.like == null ? null : parseCount(res.like),
+        save: res.save == null ? null : parseCount(res.save),
+        cmt: res.cmt == null ? null : parseCount(res.cmt),
         author,
       };
     }
@@ -807,6 +828,7 @@ module.exports = {
   isDeadNoinfo,
   unknownDetail,
   parseCount,
+  parseCountOrNull,
   pickChromeUa,
   nextXhsPartition,
   nextDouyinPartition,
@@ -919,6 +941,18 @@ if (require.main === module) {
   setPacing('slow');
   assert.strictEqual(downshiftPacing(), 'veryslow', '중간 tier에서도 한 단계만');
   setPacing('normal'); // 셀프테스트 후 기본 복구
+
+  // 2.0.0: 수치 파싱 — '1.2만'을 1로 만들지 않고, 미수집을 0으로 만들지 않는다
+  assert.strictEqual(parseCountOrNull('231'), 231);
+  assert.strictEqual(parseCountOrNull('1.2万'), 12000, '만 단위 환산(parseInt였다면 1)');
+  assert.strictEqual(parseCountOrNull('1.2만'), 12000);
+  assert.strictEqual(parseCountOrNull('0'), 0, '0은 유효한 값');
+  assert.strictEqual(parseCountOrNull(null), null, '미수집은 null');
+  assert.strictEqual(parseCountOrNull(''), null, '빈 값은 null');
+  assert.strictEqual(parseCountOrNull(undefined), null);
+  assert.strictEqual(parseCount(null), 0, '기존 parseCount는 그대로(도우인 라벨=0 규칙 유지)');
+  assert.ok(EXTRACT_SCRIPT.includes('likeRaw'), 'EXTRACT_SCRIPT가 원문을 반환');
+  assert.ok(!EXTRACT_SCRIPT.includes('parseInt(info.likedCount'), '페이지 안에서 parseInt로 뭉개지 않음');
 
   // 1.9.15: 300031 토큰 오류는 삭제가 아니다
   assert.strictEqual(classifyXhsNoinfo({ status: 'noinfo', path: '/404?source=/404/sec_UbKmhtnn?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2F6a1&error_code=300031&error_msg=Sorry' }).kind, 'token');

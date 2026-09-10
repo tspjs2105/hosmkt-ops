@@ -30,12 +30,68 @@ const journal = require('./src/journal');
 const updater = require('./src/updater');
 const statusReporter = require('./src/status-reporter');
 const slackNotifier = require('./src/slack-notifier');
+// 2.0.0: DB 연동(테스트 단계) — 수집 결과를 영구 outbox에 남기고 수신 API로 배치 전송한다.
+// 시트 쓰기 경로는 그대로 두고 완전히 분리 — 전송 실패가 기존 수집/시트 저장을 잃게 하지 않는다.
+const outboxMod = require('./src/outbox');
+const dbSink = require('./src/db-sink');
+const ingestToken = require('./src/ingest-token');
 
 let mainWindow = null;
 let cronJob = null;
 let isRunning = false;
 let currentControl = null;
 let currentRunLogPath = null; // 실행 중 자동 로그 파일 경로(실행 밖에선 null)
+
+// 2.0.0: outbox/sink는 앱 수명 전체에 하나만. 실행이 끝나도 미전송 이벤트는 남아 있어야 한다.
+let outbox = null;
+let sink = null;
+function ensureSink() {
+  if (sink) return sink;
+  try {
+    outbox = outboxMod.open({ dir: path.join(app.getPath('userData'), 'outbox') });
+    sink = dbSink.createSink({
+      outbox,
+      getConfig: () => loadConfig(),
+      getToken: () => ingestToken.getToken({ dir: app.getPath('userData') }),
+      log: sendLog,
+      version: app.getVersion(),
+    });
+  } catch (e) {
+    sendLog(`[DB연동] 초기화 실패(무시, 기존 동작 유지): ${e && e.message ? e.message : e}`);
+    if (outbox) { try { outbox.close(); } catch (_) { /* 무시 */ } }
+    outbox = null; sink = null;
+  }
+  return sink;
+}
+
+// 실행 시작 전 준비: 꺼져 있으면 아무것도 안 한다(기본 false).
+async function prepareSink() {
+  const cfg = loadConfig();
+  if (!cfg.dbSyncEnabled) return null;
+  const sk = ensureSink();
+  if (!sk) return null;
+  if (!cfg.ingestBaseUrl) {
+    sendLog('[DB연동] 켜져 있으나 수신 주소가 비어 있음 — outbox에만 쌓입니다(전송 안 함).');
+    return sk;
+  }
+  try {
+    const r = await sk.refreshJobs();
+    if (!r.ok && r.reason !== 'disabled') sendLog(`[DB연동] 작업 목록 갱신 실패: ${r.reason} — outbox에 보관합니다.`);
+  } catch (e) {
+    sendLog(`[DB연동] 작업 목록 갱신 오류(무시): ${e && e.message ? e.message : e}`);
+  }
+  return sk;
+}
+
+// UI에 미전송/보류 건수를 밀어준다(실행 중/후).
+function sendIngestState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    const st = sink ? sink.status() : null;
+    const tk = ingestToken.status({ dir: app.getPath('userData') });
+    mainWindow.webContents.send('ingest-state', { ...(st || { enabled: false, counts: null }), token: tk });
+  } catch (e) { /* 무시 */ }
+}
 
 function sendRunState() {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -267,9 +323,11 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     const cfg = loadConfig();
     const runMode = ['full', 'incompleteRecheck', 'incomplete', 'deletedRecheck'].includes(cfg.runMode) ? cfg.runMode : 'full';
     startStatusReporter(cfg, runMode); // 1.9.0: 외부 상태 공유(설정 시)
+    const runSink = await prepareSink(); // 2.0.0: 꺼져 있으면 null — 기존 동작 그대로
     const summary = await runner.run({
       config: cfg, log: sendLog, resume, journal, control: currentControl, only, onlyTabs, runMode,
       notify, lastDouyinUrl: loadState().lastDouyinUrl, dyRedirects: loadState().dyRedirects || {},
+      sink: runSink,
     });
     // 도우인 마지막 URL을 상태에 반영(다음 실행에 재사용). 1.9.16: 리다이렉트 이력도 보존.
     if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
@@ -323,6 +381,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
     currentControl = null;
     currentRunLogPath = null;
     sendRunState();
+    sendIngestState(); // 2.0.0: 미전송/보류 건수 갱신
   }
 }
 
@@ -345,6 +404,7 @@ async function executeQueue() {
   sendRunState();
   startStatusReporter(base, '작업 큐', true); // 1.9.0: 외부 상태 공유(설정 시)
   sendLog('=== 실행 시작 (작업 큐) ===');
+  const queueSink = await prepareSink(); // 2.0.0
   sendLog(`▶ 큐 계획: [${jobs.map((j) => j.name || '작업').join(', ')}]`);
   slackStartNow(); // 1.9.4: 큐 목록이 반영된 뒤에 시작 알림 발송
   const results = [];
@@ -387,6 +447,7 @@ async function executeQueue() {
           config: cfg, log: sendLog, resume: false, journal: null, control: currentControl,
           only: null, onlyTabs: null, runMode, notify, lastDouyinUrl: loadState().lastDouyinUrl, // 1.9.14: 큐에서도 퍼즐 알림
           dyRedirects: loadState().dyRedirects || {},
+          sink: queueSink, // 2.0.0
         });
         if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
         saveState({ dyRedirects: summary.dyRedirects || {} });
@@ -447,6 +508,7 @@ async function executeQueue() {
     currentControl = null;
     currentRunLogPath = null;
     sendRunState();
+    sendIngestState(); // 2.0.0
   }
   return { ok: true };
 }
@@ -470,12 +532,108 @@ ipcMain.handle('check-update', async () => {
   }
 });
 
+// ---------- 2.0.0: DB 연동(테스트 단계) ----------
+// 원칙: 토큰 원문은 renderer로 절대 내보내지 않는다(지문 8자만). 저장은 OS 보안 저장소만 사용.
+ipcMain.handle('ingest-status', () => {
+  const cfg = loadConfig();
+  const st = sink ? sink.status() : { enabled: !!cfg.dbSyncEnabled, baseUrl: cfg.ingestBaseUrl || '', halted: null, jobs: 0, counts: null, stats: null };
+  return { ok: true, status: st, token: ingestToken.status({ dir: app.getPath('userData') }) };
+});
+
+ipcMain.handle('ingest-set-token', (_e, token) => {
+  const r = ingestToken.setToken(token, { dir: app.getPath('userData') });
+  if (r.ok) sendLog(`[DB연동] 토큰 저장됨(지문 ${r.fingerprint}). 원문은 화면·로그에 남기지 않습니다.`);
+  else sendLog(`[DB연동] 토큰 저장 거부: ${r.reason}`);
+  sendIngestState();
+  return r;
+});
+
+ipcMain.handle('ingest-clear-token', () => {
+  const r = ingestToken.clearToken({ dir: app.getPath('userData') });
+  sendLog('[DB연동] 저장된 토큰을 삭제했습니다.');
+  sendIngestState();
+  return r;
+});
+
+ipcMain.handle('ingest-refresh-jobs', async () => {
+  const cfg = loadConfig();
+  if (!cfg.dbSyncEnabled) return { ok: false, error: 'DB 연동이 꺼져 있습니다' };
+  if (!cfg.ingestBaseUrl) return { ok: false, error: '수신 주소(LABL_INGEST_BASE_URL)가 비어 있습니다' };
+  const sk = ensureSink();
+  if (!sk) return { ok: false, error: 'DB 연동 초기화 실패' };
+  try {
+    const r = await sk.refreshJobs();
+    sendIngestState();
+    return r.ok ? { ok: true, size: r.size } : { ok: false, error: r.reason };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// 수동 전송: 실행이 끝난 뒤 남은 미전송 건을 밀어낸다.
+ipcMain.handle('ingest-flush', async () => {
+  const cfg = loadConfig();
+  if (!cfg.dbSyncEnabled) return { ok: false, error: 'DB 연동이 꺼져 있습니다' };
+  const sk = ensureSink();
+  if (!sk) return { ok: false, error: 'DB 연동 초기화 실패' };
+  try {
+    const r = await sk.flush({ maxBatches: 50 });
+    sendLog(`[DB연동] 수동 전송: ${r.sent}건 완료${r.halted ? ` · 중단(${r.halted})` : ''}`);
+    sendIngestState();
+    return { ok: true, ...r };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// 보류(영구 오류) 목록을 다시 대기로 되돌린다 — 서버 매칭이 확정된 뒤 사용.
+ipcMain.handle('ingest-release-hold', async (_e, codes) => {
+  const cfg = loadConfig();
+  if (!cfg.dbSyncEnabled) return { ok: false, error: 'DB 연동이 꺼져 있습니다' };
+  const sk = ensureSink();
+  if (!sk || !outbox) return { ok: false, error: 'DB 연동 초기화 실패' };
+  try {
+    // 작업 목록을 다시 받아 매칭이 확정된 건만 record_id를 채워 대기로 되돌린다. 나머지는 보류 유지.
+    const r = await sk.releaseHolds(Array.isArray(codes) && codes.length ? codes : null);
+    sendLog(`[DB연동] 보류 재시도: ${r.released}건 대기로 복귀${r.stillUnmapped ? ` · 매칭 안 됨 ${r.stillUnmapped}건은 보류 유지` : ''}`);
+    sendIngestState();
+    return { ok: true, ...r };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// 보류 사유별 요약(원문 payload는 내보내지 않는다).
+ipcMain.handle('ingest-holds', () => {
+  if (!outbox) return { ok: true, holds: [] };
+  const by = new Map();
+  for (const rec of outbox.list('hold')) {
+    const k = rec.hold_code || 'UNKNOWN';
+    const cur = by.get(k) || { code: k, count: 0, sample: rec.hold_reason || '' };
+    cur.count++;
+    by.set(k, cur);
+  }
+  return { ok: true, holds: [...by.values()].sort((a, b) => b.count - a.count) };
+});
+
+ipcMain.handle('ingest-open-folder', () => {
+  if (!outbox) return { ok: false, error: 'outbox 없음' };
+  shell.openPath(outbox.dir);
+  return { ok: true, dir: outbox.dir };
+});
+
 ipcMain.handle('get-config', () => {
   const cfg = loadConfig();
   return { ...cfg, appVersion: app.getVersion(), clientEmail: cfg.serviceKeyPath ? readServiceEmail(cfg.serviceKeyPath) : '' };
 });
 
 ipcMain.handle('save-config', (_e, patch) => {
+  // 2.0.0: 수신 주소는 메인 프로세스에서도 검증 — https만(로컬 모의 서버는 http 허용). 거부되면 비운다.
+  if (patch && typeof patch.ingestBaseUrl === 'string') {
+    const v = dbSink.validateBaseUrl(patch.ingestBaseUrl);
+    if (!v.ok && v.reason) sendLog(`[DB연동] 수신 주소 거부: ${v.reason}`);
+    patch = { ...patch, ingestBaseUrl: v.ok ? v.url : '' };
+  }
   const next = saveConfig(patch);
   // 스케줄 관련 변경이면 재등록
   if ('scheduleTime' in patch || 'scheduleEnabled' in patch) rescheduleCron();
@@ -650,6 +808,9 @@ app.whenReady().then(async () => {
     }
     if (clearedSites) sendLog('앱 시작 — 사이트 세션 초기화(게스트 모드 보장).');
     rescheduleCron();
+    // 2.0.0: DB 연동이 켜져 있으면 outbox를 열어 남은 미전송 건수를 화면에 보여준다.
+    try { if (loadConfig().dbSyncEnabled) ensureSink(); } catch (e) { /* 무시 */ }
+    sendIngestState();
     // 1.8.9: 시작 시 업데이트 확인(설정에 저장소가 있을 때만). 실패해도 앱 사용에 영향 없음.
     setTimeout(() => {
       const cfg = loadConfig();

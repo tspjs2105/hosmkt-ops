@@ -430,6 +430,13 @@ async function getSheetTabs(sheets, spreadsheetId) {
   return (res.data.sheets || []).map((s) => s.properties.title);
 }
 
+// 2.0.0: 탭 제목 + gid(sheetId)를 한 번에. 관측 이벤트의 source.sheet_id(진단용)에 쓴다.
+// 호출 수는 getSheetTabs와 동일(같은 spreadsheets.get에서 필드만 하나 더 받는다).
+async function getSheetTabsDetailed(sheets, spreadsheetId) {
+  const res = await withRetry(() => sheets.spreadsheets.get({ spreadsheetId, fields: 'sheets.properties(title,sheetId)' }), 'getSheetTabsDetailed');
+  return (res.data.sheets || []).map((s) => ({ title: s.properties.title, sheetId: s.properties.sheetId }));
+}
+
 // 한 탭을 그리드로 읽음: 값 + 하이퍼링크.
 // 반환: rows[r][c] = { value: 표시문자열, hyperlink: string|null }
 async function readTabGrid(sheets, spreadsheetId, tabTitle) {
@@ -523,6 +530,7 @@ module.exports = {
   readServiceEmail,
   getMasterHospitals,
   getSheetTabs,
+  getSheetTabsDetailed,
   readTabGrid,
   cellUrl,
   writeCell,
