@@ -54,7 +54,7 @@ async function test(name, fn) {
 }
 
 (async function main() {
-  console.log('\n== 2.0.0 DB 연동 인수 테스트 (모의 서버) ==\n');
+  console.log(`\n== DB 연동 인수 테스트 (모의 서버) — collector ${require('../package.json').version} ==\n`);
 
   // ---------------------------------------------------------------- 1
   await test('1. 동일 이벤트 두 번 전송 — 서버에 한 번만 저장, 두 번째는 duplicate', async ({ mock, base }) => {
