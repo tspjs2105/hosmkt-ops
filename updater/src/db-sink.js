@@ -31,7 +31,15 @@ const STATUSES = ['success', 'partial', 'blocked', 'login_required', 'not_found'
 // 규칙: 0은 유효한 값이다. 빈 값·미수집·접근 실패는 0이 아니라 null.
 // 음수 없음, 안전 정수만. 소수/NaN/Infinity는 null.
 function safeMetric(v) {
-  if (v === null || v === undefined || v === '') return null;
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'boolean') return null;                 // true/false → 1/0 변환 금지(서버 요청 2026-09-10)
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (t === '') return null;                             // 공백만 있는 문자열은 미수집
+    if (!/^\d+$/.test(t)) return null;                     // 숫자 아닌 문자열 거부(Number(' ')=0 방지)
+    v = t;
+  }
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
   const n = typeof v === 'number' ? v : Number(v);
   if (!Number.isFinite(n)) return null;
   if (n < 0) return null;
@@ -132,6 +140,12 @@ function redact(s) {
  */
 // 수신 주소 검증 — 렌더러 검사와 별개로 여기서도 막는다(설정 파일을 손으로 고쳐도 토큰이
 // 엉뚱한 호스트로 나가면 안 된다). https만 허용, http는 루프백(로컬 모의 서버)만.
+// 확정된 수신 도메인만 허용한다(SSRF·토큰 유출 방지). 로컬 테스트 서버는 예외.
+// 서버 담당자가 도메인을 바꾸면 여기와 설계 문서를 함께 갱신한다.
+const ALLOWED_INGEST_HOSTS = [
+  'labl-marketing-ingest.tspjs21.workers.dev',
+];
+
 function validateBaseUrl(str) {
   const v = String(str || '').trim().replace(/\/+$/, '');
   if (!v) return { ok: false, url: '', reason: '' };
@@ -140,12 +154,16 @@ function validateBaseUrl(str) {
   if (u.username || u.password) return { ok: false, url: '', reason: '주소에 자격증명 포함 금지' };
   if (u.search || u.hash) return { ok: false, url: '', reason: '기본 주소에 쿼리/해시 금지' };
   const loop = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(u.hostname);
-  if (u.protocol === 'https:') return { ok: true, url: v, reason: null };
   if (u.protocol === 'http:' && loop) return { ok: true, url: v, reason: null };
-  return { ok: false, url: '', reason: 'https 주소만 허용(로컬 테스트 서버 제외)' };
+  if (u.protocol !== 'https:') return { ok: false, url: '', reason: 'https 주소만 허용(로컬 테스트 서버 제외)' };
+  if (!ALLOWED_INGEST_HOSTS.includes(u.hostname.toLowerCase())) {
+    return { ok: false, url: '', reason: `허용된 수신 도메인이 아님: ${u.hostname} (허용: ${ALLOWED_INGEST_HOSTS.join(', ')})` };
+  }
+  return { ok: true, url: v, reason: null };
 }
 
-function createSink({ outbox, getConfig, getToken, log, version }) {
+function createSink({ outbox, getConfig, getToken, log, version, jobsPageLimit }) {
+  const PAGE_LIMIT = Number(jobsPageLimit) > 0 ? Number(jobsPageLimit) : JOBS_PAGE_LIMIT; // 테스트용 축소 허용
   const emit = typeof log === 'function' ? log : () => {};
   const cfg = () => (typeof getConfig === 'function' ? getConfig() : {}) || {};
 
@@ -179,7 +197,7 @@ function createSink({ outbox, getConfig, getToken, log, version }) {
     if (!enabled() || !baseUrl()) return { ok: false, reason: 'disabled' };
     const map = new Map();
     let cursor = '';
-    for (let page = 0; page < JOBS_PAGE_LIMIT; page++) {
+    for (let page = 0; page < PAGE_LIMIT; page++) {
       const url = `${baseUrl()}/api/ingest/v1/jobs${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`;
       const r = await request(url, { headers: authHeaders() });
       if (r.status === 401 || r.status === 403) {
@@ -198,6 +216,11 @@ function createSink({ outbox, getConfig, getToken, log, version }) {
       }
       cursor = (r.json && r.json.next_cursor) || '';
       if (!cursor) break;
+    }
+    if (cursor) {
+      // 페이지 상한을 다 썼는데도 다음 페이지가 남았다 — 불완전 목록으로 매칭하면 안 된다(서버 요청 2026-09-10).
+      emit(`DB 연동: 작업 목록이 ${PAGE_LIMIT}페이지를 넘어 불완전 — 기존 목록 유지, 전송 보류`);
+      return { ok: false, reason: `작업 목록 불완전(${PAGE_LIMIT}페이지 초과)`, incomplete: true };
     }
     jobMap = map;
     jobsLoadedAt = Date.now();
@@ -405,7 +428,7 @@ function createSink({ outbox, getConfig, getToken, log, version }) {
 }
 
 module.exports = {
-  createSink, mapStatus, safeMetric, normalizeMetrics, backoffMs, redact, request, validateBaseUrl,
+  createSink, mapStatus, safeMetric, normalizeMetrics, backoffMs, redact, request, validateBaseUrl, ALLOWED_INGEST_HOSTS,
   SCHEMA_VERSION, MAX_EVENTS_PER_BATCH, MAX_BATCH_BYTES, STATUSES,
 };
 
@@ -422,6 +445,14 @@ if (require.main === module) {
   assert.strictEqual(safeMetric(-1), null, '음수는 null');
   assert.strictEqual(safeMetric('1.2만'), null, '단위 문자열은 여기서 만들지 않는다(수집기가 이미 환산)');
   assert.strictEqual(safeMetric(12000), 12000);
+  assert.strictEqual(safeMetric(' '), null, '공백은 null(Number(" ")=0 금지)');
+  assert.strictEqual(safeMetric(false), null, 'boolean은 null');
+  assert.strictEqual(safeMetric(true), null, 'boolean은 null');
+  assert.strictEqual(safeMetric(' 12 '), 12, '앞뒤 공백은 허용');
+  assert.strictEqual(safeMetric('1e3'), null, '지수 표기 거부');
+  assert.strictEqual(validateBaseUrl('https://labl-marketing-ingest.tspjs21.workers.dev/').url, 'https://labl-marketing-ingest.tspjs21.workers.dev');
+  assert.strictEqual(validateBaseUrl('https://evil.example.com').ok, false, '허용 목록 밖 도메인 거부');
+  assert.strictEqual(validateBaseUrl('http://127.0.0.1:8787').ok, true, '로컬 테스트 서버 허용');
   assert.deepStrictEqual(normalizeMetrics(null), { likes: null, saves: null, comments: null });
 
   // 상태 매핑

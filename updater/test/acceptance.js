@@ -476,8 +476,10 @@ async function test(name, fn) {
     assert.strictEqual(dbSink.safeMetric(-1), null);
   });
 
-  await test('부가 I. 수신 주소는 https만(로컬 http 예외) — 토큰이 엉뚱한 호스트로 나가지 않는다', async () => {
-    assert.strictEqual(dbSink.validateBaseUrl('https://ingest.example.com/').ok, true);
+  await test('부가 I. 수신 주소는 확정 도메인만(로컬 http 예외) — 토큰이 엉뚱한 호스트로 나가지 않는다', async () => {
+    assert.strictEqual(dbSink.validateBaseUrl('https://labl-marketing-ingest.tspjs21.workers.dev/').ok, true, '확정 도메인');
+    assert.strictEqual(dbSink.validateBaseUrl('https://ingest.example.com/').ok, false, '허용 목록 밖 https도 거부(2026-09-10 서버 요청)');
+    assert.strictEqual(dbSink.validateBaseUrl('https://labl-marketing-ingest.tspjs21.workers.dev.evil.com/').ok, false, '접미사 위장 거부');
     assert.strictEqual(dbSink.validateBaseUrl('http://127.0.0.1:4321').ok, true);
     assert.strictEqual(dbSink.validateBaseUrl('http://localhost:4321').ok, true);
     assert.strictEqual(dbSink.validateBaseUrl('http://ingest.example.com').ok, false);
@@ -495,6 +497,30 @@ async function test(name, fn) {
     await sink.refreshJobs(); await sink.flush();
     srv.close();
     assert.strictEqual(hit, 0, '거부된 주소로 요청이 나가면 안 된다');
+  });
+
+  await test('부가 J. 작업 목록 페이지 상한 초과 — 불완전 목록으로 매칭하지 않는다', async ({ base }) => {
+    // 서버 5건을 1건씩 페이지네이션, 클라이언트 상한 2페이지 → 3건 남음
+    const d = tmpDir('pages');
+    const ob = outboxMod.open({ dir: d });
+    const m2 = createMockServer({ jobsPageSize: 1 });
+    const base2 = await m2.listen();
+    try {
+      const sink = dbSink.createSink({
+        outbox: ob, getConfig: () => ({ dbSyncEnabled: true, ingestBaseUrl: base2 }),
+        getToken: () => 'test-token-ok', log: silent, version: '2.0.0', jobsPageLimit: 2,
+      });
+      const r = await sink.refreshJobs();
+      assert.strictEqual(r.ok, false, '상한을 넘기면 성공으로 끝내지 않는다');
+      assert.strictEqual(r.incomplete, true);
+      assert.strictEqual(sink.status().jobs, 0, '불완전 목록을 매칭에 쓰지 않는다');
+      // 상한을 넉넉히 주면 정상
+      const sink2 = dbSink.createSink({
+        outbox: ob, getConfig: () => ({ dbSyncEnabled: true, ingestBaseUrl: base2 }),
+        getToken: () => 'test-token-ok', log: silent, version: '2.0.0', jobsPageLimit: 50,
+      });
+      assert.strictEqual((await sink2.refreshJobs()).ok, true);
+    } finally { await m2.close(); }
   });
 
   console.log(`\n== 결과: 통과 ${pass} · 실패 ${fail} ==\n`);
