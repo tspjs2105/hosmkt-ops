@@ -368,14 +368,16 @@ function tidyErrMessage(err) {
   return msg;
 }
 const CALL_TIMEOUT_MS = 90000; // 1.9.16: 인증 갱신 포함 호출 1건 상한(gaxios timeout이 못 잡는 경로 대비)
-async function withRetry(fn, label = 'sheets') {
+const WRITE_TIMEOUT_MS = 45000; // 2.0.2: 쓰기는 45초면 충분 — 90초 타임아웃×재시도로 한 행에 9분 걸리던 실측
+const BACKOFF_MAX_MS = 15000;   // 2.0.2: 재시도 대기 상한 60초→15초(최악 합계 ~30초)
+async function withRetry(fn, label = 'sheets', timeoutMs = CALL_TIMEOUT_MS) {
   const MAX = 5;
   for (let attempt = 0; ; attempt++) {
     let timer = null;
     try {
       return await Promise.race([
         fn(),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 요청 ${CALL_TIMEOUT_MS / 1000}초 초과(timeout)`)), CALL_TIMEOUT_MS); }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 요청 ${timeoutMs / 1000}초 초과(timeout)`)), timeoutMs); }),
       ]);
     } catch (err) {
       if (!isTransient(err) || attempt >= MAX) {
@@ -383,7 +385,7 @@ async function withRetry(fn, label = 'sheets') {
         if (isTransient(err)) { try { err.message = tidyErrMessage(err); } catch (e) { /* 무시 */ } }
         throw err;
       }
-      const wait = Math.min(60000, 1000 * 2 ** attempt) + Math.floor(Math.random() * 1000);
+      const wait = Math.min(BACKOFF_MAX_MS, 1000 * 2 ** attempt) + Math.floor(Math.random() * 1000);
       await new Promise((r) => setTimeout(r, wait));
     } finally {
       if (timer) clearTimeout(timer);
@@ -474,22 +476,40 @@ async function writeCell(sheets, spreadsheetId, tabTitle, colIdx, rowNum1Based, 
     range: a1,
     valueInputOption: 'RAW',
     requestBody: { values: [[value]] },
-  }), 'writeCell');
+  }), 'writeCell', WRITE_TIMEOUT_MS);
   return a1;
 }
 
 // 여러 셀 일괄 쓰기(RAW). cells=[{col,rowNum,value}]. 빈 배열이면 no-op.
 // 행 단위 쓰기를 1콜로 묶어 쿼터·왕복을 줄인다.
-async function writeCells(sheets, spreadsheetId, tabTitle, cells) {
+// 2.0.2: clear={col, fromRow, toRow} 를 주면 그 열 구간을 같은 batchUpdate 안에서 비운다 — 별도 clear 호출이
+// 없으므로 "clear는 됐는데 write는 실패" 나 "타임아웃난 clear가 뒤늦게 실행돼 방금 쓴 스탬프를 지움"이 불가능.
+// 겹치는 셀은 열 배열에 합쳐 넣고 개별 range에서 뺀다(같은 요청 안 range 적용 순서에 기대지 않음).
+async function writeCells(sheets, spreadsheetId, tabTitle, cells, clear = null) {
   if (!cells || !cells.length) return [];
-  const data = cells.map((c) => ({
+  let rest = cells;
+  const data = [];
+  if (clear && clear.col != null && clear.col !== -1 && clear.toRow >= clear.fromRow) {
+    const n = clear.toRow - clear.fromRow + 1;
+    const colVals = new Array(n).fill('');
+    rest = [];
+    for (const c of cells) {
+      if (c.col === clear.col && c.rowNum >= clear.fromRow && c.rowNum <= clear.toRow) colVals[c.rowNum - clear.fromRow] = c.value;
+      else rest.push(c);
+    }
+    data.push({
+      range: `${quoteSheetName(tabTitle)}!${colToA1(clear.col)}${clear.fromRow}:${colToA1(clear.col)}${clear.toRow}`,
+      values: colVals.map((v) => [v]),
+    });
+  }
+  for (const c of rest) data.push({
     range: `${quoteSheetName(tabTitle)}!${colToA1(c.col)}${c.rowNum}`,
     values: [[c.value]],
-  }));
+  });
   await withRetry(() => sheets.spreadsheets.values.batchUpdate({
     spreadsheetId,
     requestBody: { valueInputOption: 'RAW', data },
-  }), 'writeCells');
+  }), 'writeCells', WRITE_TIMEOUT_MS);
   return data.map((d) => d.range);
 }
 
@@ -497,7 +517,7 @@ async function writeCells(sheets, spreadsheetId, tabTitle, cells) {
 async function clearColumn(sheets, spreadsheetId, tabTitle, colIdx, fromRow1Based) {
   const col = colToA1(colIdx);
   const range = `${quoteSheetName(tabTitle)}!${col}${fromRow1Based}:${col}`;
-  await withRetry(() => sheets.spreadsheets.values.clear({ spreadsheetId, range }), 'clearColumn');
+  await withRetry(() => sheets.spreadsheets.values.clear({ spreadsheetId, range }), 'clearColumn', WRITE_TIMEOUT_MS);
   return range;
 }
 
@@ -744,5 +764,22 @@ if (require.main === module) {
   assert.strictEqual(nowStamp(new Date(2026, 6, 5, 9, 3)), '2026-07-05 09:03');
   assert.strictEqual(nowStamp(new Date(2026, 11, 25, 14, 30)), '2026-12-25 14:30');
 
-  console.log('sheets.js 셀프테스트 통과');
+  // 2.0.2: writeCells의 clear 동봉 — 열 구간 배열에 스탬프를 합치고 개별 range에서 제외한다
+  (async () => {
+    let captured = null;
+    const fake = { spreadsheets: { values: { batchUpdate: async (req) => { captured = req.requestBody.data; return {}; } } } };
+    await writeCells(fake, 'SID', '6.기자단', [
+      { col: 9, rowNum: 5, value: '2026-09-15 17:00' }, // 스탬프(구간 안)
+      { col: 3, rowNum: 5, value: 120 },                // 수치
+      { col: 9, rowNum: 99, value: 'x' },               // 스탬프(구간 밖) → 개별 range
+    ], { col: 9, fromRow: 3, toRow: 10 });
+    assert.strictEqual(captured.length, 3, '열 구간 1 + 개별 2');
+    assert.strictEqual(captured[0].range, "'6.기자단'!J3:J10");
+    assert.strictEqual(captured[0].values.length, 8);
+    assert.deepStrictEqual(captured[0].values[2], ['2026-09-15 17:00'], '5행 스탬프가 구간 배열에 합쳐짐');
+    assert.deepStrictEqual(captured[0].values[0], [''], '나머지는 빈 문자열(=지움)');
+    assert.ok(!captured.slice(1).some((d) => d.range === "'6.기자단'!J5"), '겹치는 셀은 개별 range에서 제외');
+    assert.ok(captured.slice(1).some((d) => d.range === "'6.기자단'!J99"));
+    console.log('sheets.js 셀프테스트 통과');
+  })().catch((e) => { console.error(e); process.exit(1); });
 }

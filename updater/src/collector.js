@@ -143,6 +143,8 @@ async function warmupXhs(win) {
     /* 스크롤 실패는 무시 */
   }
   await sleep(rand(1500, 3500));
+  // 2.0.2: 피드에 뜬 노트 링크(토큰 포함)를 카나리 풀에 수확 — 추가 요청 없음(이미 열린 페이지에서 DOM만 읽음).
+  try { await harvestCanaries(win); } catch (_) { /* 수확 실패는 무시 */ }
 }
 
 // 도우인 봇 퍼즐/캡차 벽 감지: DOM에 captcha 요소(id/class에 'captcha' 또는 captcha iframe)가
@@ -184,37 +186,88 @@ const CANARY_URLS = [
   'https://www.xiaohongshu.com/explore/6a7305cc0000000008009c00?xsec_token=AB8scOQk3EyXQdYQ6PXpMH6CpvDQX5QCBUDfyZAHTPB3I=&xsec_source=pc_search',
   'https://www.xiaohongshu.com/explore/6a745f93000000000c003000?xsec_token=ABJbDp58bLLyxXRPQ2_3lE2tR7ZPG2clw1ycXhe1tYIQU=&xsec_source=pc_search',
 ];
-// 실행 중 삭제(/404)로 판명된 카나리는 자동 제외(경고 로그). 프로세스 수명 동안 유지.
+// 실행 중 삭제(/404)로 판명된 정적 카나리는 자동 제외(경고 로그). 프로세스 수명 동안 유지.
 const canaryDead = new Set();
 
-// 1.9.13: 카나리 판정 — 같은 세션에서(교체 없이) 살아있는 기준 게시물을 연다.
-//  반환 { status:'ok'|'exception'|'login'|'none'|'unknown', requests, code }
+// 2.0.2: 동적 카나리 풀 — 하드코딩 URL의 xsec_token은 열흘 남짓이면 만료돼 "전부 삭제"로 오판되던 문제
+// (1.9.13·1.9.15·9/15 세 번째 재발). 이제 카나리는 실행 중에 스스로 채운다:
+//   1) 워밍업 때 /explore 피드에서 토큰 붙은 노트 링크를 수확(harvestCanaries)
+//   2) 방금 정상 수집된 게시물을 시딩(canarySeed) — 가장 신뢰할 수 있는 "지금 열리는 링크"
+// 정적 CANARY_URLS는 풀이 비었을 때의 폴백. 토큰 만료(token)는 '삭제'가 아니라 '후보 소진'으로 센다.
+const CANARY_POOL_MAX = 12;
+const CANARY_CHECK_MAX_REQ = 3; // 한 번의 판정에 쓰는 요청 상한(카나리 열기도 세션 한도에 계수됨)
+const canaryPool = []; // [{ url, id, from:'seed'|'feed' }] 최신 우선
+const canaryStats = { seeded: 0, harvested: 0, expired: 0, dead: 0 };
+
+function canarySeed(url, from = 'seed') {
+  try {
+    const u = normalizeXhsUrl(url);
+    if (!/xsec_token=/.test(u)) return false; // 토큰 없는 링크는 카나리로 못 씀(300031)
+    const id = xhsNoteId(u);
+    if (!id) return false;
+    const i = canaryPool.findIndex((c) => c.id === id);
+    if (i !== -1) canaryPool.splice(i, 1);
+    canaryPool.unshift({ url: u, id, from });
+    if (canaryPool.length > CANARY_POOL_MAX) canaryPool.length = CANARY_POOL_MAX;
+    if (from === 'seed') canaryStats.seeded += 1; else canaryStats.harvested += 1;
+    return true;
+  } catch (_) { return false; }
+}
+function canaryDrop(id) {
+  const i = canaryPool.findIndex((c) => c.id === id);
+  if (i !== -1) canaryPool.splice(i, 1);
+}
+
+// 현재 페이지(/explore 피드)에서 토큰 붙은 노트 링크를 긁는다. 페이지 로드는 호출자가 이미 했다고 가정.
+const HARVEST_SCRIPT = `(function(){try{var out=[],seen={};var as=document.querySelectorAll('a[href*="/explore/"]');for(var i=0;i<as.length;i++){var h=as[i].href||'';if(h.indexOf('xsec_token=')===-1)continue;var m=h.match(/\\/explore\\/([0-9a-f]{24})/);if(!m||seen[m[1]])continue;seen[m[1]]=1;out.push(h);if(out.length>=8)break;}return out;}catch(e){return [];}})()`;
+async function harvestCanaries(win) {
+  const hrefs = await execJs(win, HARVEST_SCRIPT, 4000);
+  let n = 0;
+  for (const h of (Array.isArray(hrefs) ? hrefs : [])) if (canarySeed(h, 'feed')) n += 1;
+  return n;
+}
+
+// 판정에 쓸 후보 목록: 동적 풀(최신 우선) → 정적 폴백(죽지 않은 것). 반환 [{url,id,static}]
+function canaryCandidates() {
+  const out = canaryPool.map((c) => ({ url: c.url, id: c.id, static: false }));
+  for (const u of CANARY_URLS) if (!canaryDead.has(u)) out.push({ url: u, id: xhsNoteId(u), static: true });
+  return out;
+}
+
+// 1.9.13/2.0.2: 카나리 판정 — 같은 세션에서(교체 없이) 살아있는 기준 게시물을 연다.
+//  반환 { status:'ok'|'exception'|'login'|'none'|'unknown', requests, code, expired, dead, candidates }
 //   ok        : 하나라도 정상 → 세션 정상(튕김은 그 게시물만의 문제)
 //   exception : 카나리마저 website-login/error(300011 등) → 상위 위험제어(세션 교체로 안 풀림)
-//   login     : 남은 카나리 전부 /login → 세션 한도(쿠키 리셋으로 해제)
-//   none      : 살아있는 카나리가 하나도 없음(전부 삭제) → 판정 불가, 카나리 교체 필요
+//   login     : 카나리가 /login → 세션 한도(쿠키 리셋으로 해제)
+//   none      : 시도할 후보가 없음(풀 비었고 정적도 소진) → 판정 불가. 워밍업 재수확 필요
 //   unknown   : 타임아웃 등
 async function canaryCheck(win) {
-  let requests = 0, sawLogin = 0, sawUnknown = 0, code = '';
-  for (const u of CANARY_URLS) {
-    if (canaryDead.has(u)) continue;
+  let requests = 0, sawLogin = 0, sawUnknown = 0, expired = 0, dead = 0, code = '';
+  const cands = canaryCandidates();
+  if (!cands.length) return { status: 'none', requests, code, expired, dead, candidates: 0 };
+  for (const c of cands) {
+    if (requests >= CANARY_CHECK_MAX_REQ) break;
     requests += 1;
     let r = null;
-    try { r = await collectPost(win, u); } catch (e) { r = { kind: 'unknown' }; }
+    try { r = await collectPost(win, c.url); } catch (e) { r = { kind: 'unknown' }; }
     if (!r) { sawUnknown += 1; continue; }
-    if (r.kind === 'ok') return { status: 'ok', requests, code: '' };
-    if (r.kind === 'exception') return { status: 'exception', requests, code: r.code || '' };
-    if (r.kind === 'dead' || r.kind === 'token') { canaryDead.add(u); continue; } // 1.9.15: 토큰 만료 카나리도 제외
+    if (r.kind === 'ok') return { status: 'ok', requests, code: '', expired, dead, candidates: cands.length };
+    if (r.kind === 'exception') return { status: 'exception', requests, code: r.code || '', expired, dead, candidates: cands.length };
+    if (r.kind === 'token') { expired += 1; canaryStats.expired += 1; if (c.static) canaryDead.add(c.url); else canaryDrop(c.id); continue; }
+    if (r.kind === 'dead') {
+      if (r.explicit === false) { sawUnknown += 1; continue; } // 홈 튕김은 세션 신호 — 후보를 버리지 않는다
+      dead += 1; canaryStats.dead += 1; if (c.static) canaryDead.add(c.url); else canaryDrop(c.id); continue;
+    }
     if (r.kind === 'login') { sawLogin += 1; continue; }
     sawUnknown += 1;
   }
-  const alive = CANARY_URLS.filter((u) => !canaryDead.has(u)).length;
-  if (alive === 0) return { status: 'none', requests, code };
-  if (sawLogin > 0 && sawUnknown === 0) return { status: 'login', requests, code };
-  if (sawLogin > 0) return { status: 'login', requests, code }; // 일부 타임아웃이어도 로그인 신호 우선
-  return { status: 'unknown', requests, code };
+  const left = canaryCandidates().length;
+  if (sawLogin > 0) return { status: 'login', requests, code, expired, dead, candidates: left };
+  if (left === 0) return { status: 'none', requests, code, expired, dead, candidates: 0 };
+  return { status: 'unknown', requests, code, expired, dead, candidates: left };
 }
-function canaryAliveCount() { return CANARY_URLS.filter((u) => !canaryDead.has(u)).length; }
+function canaryAliveCount() { return canaryCandidates().length; }
+function canaryInfo() { return { pool: canaryPool.length, static: CANARY_URLS.filter((u) => !canaryDead.has(u)).length, ...canaryStats }; }
 
 // 하위 호환: 하나라도 열리면 true.
 async function canaryAlive(win) {
@@ -440,7 +493,15 @@ function classifyXhsNoinfo(res) {
       return { kind: 'token', code: '300031', detail: 'xsec_token 없음/무효(300031)' };
     }
   }
-  if (isDeadNoinfo(res)) return { kind: 'dead', detail: String(res.path || '') };
+  if (isDeadNoinfo(res)) {
+    // 2.0.2: 명시 신호(/404 경로·errorCode 쿼리)와 홈 튕김(/, /explore)을 구분한다. 홈 튕김은 세션이
+    // 흔들릴 때도 나오므로(9/15 실측: 카나리 전멸 상태에서 402행 탭이 줄줄이 '명시 404(/)') 단독으로는
+    // 삭제 근거가 약하다 → runner가 카나리 정상일 때만 삭제로 확정한다.
+    const rawPath = String(res.path || '');
+    const path0 = rawPath.split('?')[0];
+    const explicit = /^\/404(\/|$)/.test(path0) || /(?:^|[?&])errorCode=/.test(rawPath) || /(?:^|[?&])source=404(?:&|$)/.test(rawPath.split('?')[1] || '');
+    return { kind: 'dead', explicit, detail: explicit ? rawPath : `홈 튕김(${path0 || '/'})` };
+  }
   for (const c of cand) {
     if (!c) continue;
     if (/website-login\/error/i.test(c)) {
@@ -802,6 +863,9 @@ module.exports = {
   canaryAlive,
   canaryCheck,
   canaryAliveCount,
+  canarySeed,
+  harvestCanaries,
+  canaryInfo,
   CANARY_URLS,
   classifyXhsNoinfo,
   xhsTokenMissing,
@@ -1025,6 +1089,37 @@ if (require.main === module) {
     assert.strictEqual(await execJs(goneWin, '1', 50), null, '파괴된 창은 null');
     const okWin = { isDestroyed: () => false, webContents: { executeJavaScript: async () => 42 } };
     assert.strictEqual(await execJs(okWin, '1', 1000), 42, '정상 실행은 결과 반환');
+    // 2.0.2: 카나리 풀·명시/홈튕김 분리
+    {
+      const tok = 'xsec_token=ABCDEFG=&xsec_source=pc_feed';
+      const a = `https://www.xiaohongshu.com/explore/aaaaaaaaaaaaaaaaaaaaaaaa?${tok}`;
+      const b = `https://www.xiaohongshu.com/explore/bbbbbbbbbbbbbbbbbbbbbbbb?${tok}`;
+      assert.strictEqual(canarySeed('https://www.xiaohongshu.com/explore/cccccccccccccccccccccccc'), false, '토큰 없는 링크는 카나리 불가');
+      assert.strictEqual(canarySeed(a), true);
+      assert.strictEqual(canarySeed(b), true);
+      assert.strictEqual(canarySeed(a), true, '재시딩은 앞으로 이동(중복 없음)');
+      const cands = canaryCandidates();
+      assert.strictEqual(cands[0].id, 'aaaaaaaaaaaaaaaaaaaaaaaa', '최근 시딩이 첫 후보');
+      assert.strictEqual(cands[1].id, 'bbbbbbbbbbbbbbbbbbbbbbbb');
+      assert.ok(cands.length >= 2 + CANARY_URLS.length - canaryDead.size, '정적 폴백이 뒤에 붙음');
+      assert.strictEqual(cands.filter((c) => !c.static).length, 2, '풀에 중복 없음');
+      for (let i = 0; i < CANARY_POOL_MAX + 5; i++) canarySeed(`https://www.xiaohongshu.com/explore/${String(i).padStart(24, '0')}?${tok}`);
+      assert.strictEqual(canaryPool.length, CANARY_POOL_MAX, '풀 상한');
+      // 명시 404 vs 홈 튕김
+      const d1 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/404?source=note&errorCode=-510001' });
+      assert.strictEqual(d1.kind, 'dead'); assert.strictEqual(d1.explicit, true, '/404+errorCode는 명시');
+      const d2 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/' });
+      assert.strictEqual(d2.kind, 'dead'); assert.strictEqual(d2.explicit, false, '홈(/) 튕김은 비명시');
+      assert.ok(/홈 튕김/.test(d2.detail));
+      const d3 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/explore' });
+      assert.strictEqual(d3.explicit, false, '/explore 홈 튕김은 비명시');
+      const d4 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/404' });
+      assert.strictEqual(d4.explicit, true, '/404 경로는 명시');
+      const d5 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/explore?source=404' });
+      assert.strictEqual(d5.explicit, true, 'explore?source=404는 명시(1.9.12 규칙 유지)');
+      const t1 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/404?source=/404/sec_x?redirectPath=y&error_code=300031' });
+      assert.strictEqual(t1.kind, 'token', '300031은 여전히 token');
+    }
     console.log('collector.js 셀프테스트 통과');
   })();
 }

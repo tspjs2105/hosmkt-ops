@@ -11,6 +11,20 @@ const C = require('./collector');
 // 이 경로는 절대 수집을 막지 않는다: sink가 없거나 토글이 꺼져 있으면 전부 no-op이고,
 // 예외는 여기서 삼킨다(서버 문제로 시트 저장·수집 결과를 잃지 않게).
 let activeSink = null;
+// 2.0.2: 시트 쓰기 큐(run() 수명). 스탬프·수치·삭제날짜 전부 여기로 모아 배치 쓰기. 없으면(테스트) 즉시 쓰기로 폴백.
+let activeWriteQ = null;
+const WQ = require('./write-queue');
+async function qWrite(sheets, spreadsheetId, tab, cells) {
+  const arr = Array.isArray(cells) ? cells : [cells];
+  if (activeWriteQ) return activeWriteQ.push(spreadsheetId, tab, arr);
+  return S.writeCells(sheets, spreadsheetId, tab, arr.filter((c) => c && c.col !== -1));
+}
+async function qFlush(emit, label) {
+  if (!activeWriteQ) return;
+  try { await activeWriteQ.flush(); } catch (err) {
+    if (typeof emit === 'function') emit(`  [시트 배치 쓰기 실패${label ? ' · ' + label : ''}] ${err && err.message ? err.message : err}`);
+  }
+}
 
 // 지금 처리 중인 행의 관측 컨텍스트. processRow는 행 루프·재시도 모두 await로 순차 실행되므로
 // 모듈 하나에 담아도 행끼리 섞이지 않는다(판정 분기 20곳에 인자를 늘리는 대신 여기서 공유).
@@ -172,7 +186,22 @@ async function checkCanary(wins, summary, emit, control) {
   // 캐시는 계수 전에 기록 — 계수 중 25건 주기 교체가 일어나면 rotateXhs가 캐시를 null로 지운다(새 세션 미확인).
   if (r.status === 'ok') summary.sessionCanaryOkAt = (summary.sessionReqs || 0) + (r.requests || 0);
   await bumpXhsRequest(wins, summary, emit, control, r.requests || 0);
-  if (r.status === 'none') emit('    ⚠ 살아있는 카나리가 없음(전부 삭제) — collector.js CANARY_URLS 교체 필요');
+  if (r.status === 'none' || (r.status === 'unknown' && (r.expired || 0) >= 2)) {
+    // 2.0.2: 후보 소진(대부분 토큰 만료). 피드에서 재수확 1회 시도(요청 1건) 후 재판정.
+    const info = C.canaryInfo();
+    emit(`    ⚠ 카나리 후보 없음(토큰 만료 ${info.expired}·삭제 ${info.dead}·풀 ${info.pool}) — 피드에서 재수확 시도`);
+    let n = 0;
+    try { await C.warmupXhs(wins.ensureXhs()); n = C.canaryInfo().pool; } catch (_) { /* 무시 */ }
+    await bumpXhsRequest(wins, summary, emit, control, 1);
+    if (n > 0) {
+      const r2 = await C.canaryCheck(wins.ensureXhs());
+      if (r2.status === 'ok') summary.sessionCanaryOkAt = (summary.sessionReqs || 0) + (r2.requests || 0);
+      await bumpXhsRequest(wins, summary, emit, control, r2.requests || 0);
+      emit(`    카나리 재수확 ${n}건 → 판정 ${r2.status}`);
+      return r2;
+    }
+    emit('    ⚠ 피드 수확도 실패 — 이번 세션은 카나리 없이 진행(홈 튕김은 삭제 보류)');
+  }
   return r;
 }
 function canaryRecentlyOk(summary) {
@@ -255,7 +284,7 @@ async function stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, 
     if (existing.startsWith('확인불가') && existing.includes(today)) return;
   }
   const d = String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `확인불가 ${S.nowStamp()}${d ? ' ' + d : ''}`);
+  await qWrite(sheets, spreadsheetId, tab, { col: cols.collectedAt, rowNum, value: `확인불가 ${S.nowStamp()}${d ? ' ' + d : ''}` });
 }
 
 // 1.9.15: 수집상태 '링크오류 YYYY-MM-DD HH:mm 사유' — xsec_token 없음/무효(300031), 게시물 아닌 링크 등.
@@ -268,7 +297,7 @@ async function stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, t
     if (existing.startsWith('링크오류') && existing.includes(today)) return;
   }
   const rs = String(reason || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `링크오류 ${S.nowStamp()}${rs ? ' ' + rs : ''}`);
+  await qWrite(sheets, spreadsheetId, tab, { col: cols.collectedAt, rowNum, value: `링크오류 ${S.nowStamp()}${rs ? ' ' + rs : ''}` });
 }
 
 // 1.9.14: 도우인 최근수집 건너뛰기 판정(순수 함수). prev=이전 수집상태 원문, postedRaw=게시일 원문.
@@ -418,7 +447,33 @@ async function stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNu
     const existing = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
     if (existing.startsWith('로그인필요') && existing.includes(today)) return;
   }
-  await S.writeCell(sheets, spreadsheetId, tab, cols.collectedAt, rowNum, `로그인필요 ${S.nowStamp()}`);
+  await qWrite(sheets, spreadsheetId, tab, { col: cols.collectedAt, rowNum, value: `로그인필요 ${S.nowStamp()}` });
+}
+
+// 2.0.2: 'dead' 결과의 최종 판정. 명시 신호(/404 경로·errorCode)는 그대로 삭제. 홈 튕김(/, /explore)은
+// 세션이 흔들릴 때도 나오므로(9/15 실측: 카나리 전멸 상태에서 402행 탭이 줄줄이 '명시 404(/)') 카나리가
+// 정상일 때만 삭제로 확정하고, 아니면 확인불가(수치 유지·삭제 보류)로 남긴다.
+async function deadVerdict({ res, where, wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, control, r }) {
+  const tag = `[${hospName}] ${tab}!${rowNum} (${pid})`;
+  if (res.explicit !== false) { // explicit === true 또는 구형 결과(필드 없음) → 종전 규칙
+    emit(`    [삭제판정] ${tag} — ${where}명시 404(${res.detail || ''}) → 삭제`);
+    await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+    return;
+  }
+  // 홈 튕김 — 카나리로 세션 상태 확인. 최근 확인 결과는 연속 홈 튕김 2건까지만 재사용(세션이 방금 흔들렸을 수
+  // 있으므로), 그 이상이면 요청을 써서라도 새로 확인한다(캐시만 믿고 줄줄이 삭제날짜 찍는 사고 방지).
+  summary.homeBounceStreak = (summary.homeBounceStreak || 0) + 1;
+  const useCache = canaryRecentlyOk(summary) && summary.homeBounceStreak <= 2;
+  const c = useCache ? { status: 'ok', cached: true } : await checkCanary(wins, summary, emit, control);
+  if (c.status === 'ok') {
+    emit(`    [삭제판정] ${tag} — ${where}${res.detail || '홈 튕김'} + 카나리 정상${c.cached ? '(최근)' : ''} → 삭제`);
+    await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+    return;
+  }
+  summary.deadHeld = (summary.deadHeld || 0) + 1;
+  if (r != null) summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+  emit(`    [확인불가] ${tag} 수치 유지 — ${where}${res.detail || '홈 튕김'} · 카나리 ${c.status} → 삭제 보류(다음 실행 재판정)`);
+  await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `${res.detail || '홈 튕김'} 카나리 ${c.status} 삭제보류`, obsKind: 'unverified' });
 }
 
 // 삭제 확정 처리: 삭제날짜 열이 있고 비었으면 오늘 날짜 기입(수치는 유지). 공용.
@@ -437,7 +492,7 @@ async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, toda
   } catch (_) { /* 보고용 — 실패 무시 */ }
   const dateVal = S.decideDeletedDate(cols.deleted, (row[cols.deleted] && row[cols.deleted].value) || '', today);
   if (dateVal !== null) {
-    await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, dateVal);
+    await qWrite(sheets, spreadsheetId, tab, { col: cols.deleted, rowNum, value: dateVal });
     summary.newDeleted++;
     emit(`    [삭제확인] [${hospName}] ${tab}!${rowNum} (${pid}) → 삭제날짜 ${dateVal}`);
   } else {
@@ -708,6 +763,7 @@ async function run({ config, log, resume = false, journal = null, control = null
 
   let stopped = false;
   activeSink = sink || null; // 2.0.0: 여기서부터 finally가 반드시 해제한다
+  activeWriteQ = WQ.createWriteQueue({ sheets, S, emit }); // 2.0.2
   try {
     // 도우인 시작 게이트: 지난 실행의 마지막 성공 도우인 URL을 열어 봇 퍼즐 벽인지 먼저 확인.
     // 퍼즐이면 창을 띄우고 사용자 해결을 최대 10분 대기(자동 풀이 없음). 미해결이면 도우인 차단 표시.
@@ -829,6 +885,8 @@ async function run({ config, log, resume = false, journal = null, control = null
       throw err;
     }
   } finally {
+    // 2.0.2: 시트 쓰기 큐 잔여분을 창 정리보다 먼저 내보낸다(정지·차단·오류로 빠져나와도 기록은 남긴다).
+    await qFlush(emit, '실행 종료');
     // runner가 만든 수집 창 정리.
     if (wins.mobile && !wins.mobile.isDestroyed()) wins.mobile.destroy();
     if (wins.xhs && !wins.xhs.isDestroyed()) wins.xhs.destroy();
@@ -840,6 +898,12 @@ async function run({ config, log, resume = false, journal = null, control = null
         emit(`미해결 ${(summary.retryRows || []).length}행 저장: ${unresolvedPath}`);
       } catch (e) { emit(`미해결 저장 실패: ${e.message}`); }
     }
+    if (activeWriteQ) {
+      const w = activeWriteQ.stats;
+      emit(`시트 쓰기 요약: 셀 ${w.pushed} · API 호출 ${w.calls} · 지연 clear ${w.cleared}탭 · 실패 ${w.failed}셀`);
+      summary.sheetWrites = { ...w };
+    }
+    activeWriteQ = null;
     // 2.0.0: 남은 관측을 마지막으로 내보내고 상태를 요약에 싣는다. 못 보낸 건 outbox에 그대로 남는다.
     await flushObs(emit);
     if (activeSink) {
@@ -854,6 +918,7 @@ async function run({ config, log, resume = false, journal = null, control = null
   }
 
   // 1.9.14: 퍼즐 미해결로 남은 이월 행 — 시트엔 아무것도 안 썼으므로(미수집 상태) 다음 '미완성만' 실행이 집어간다.
+  if (summary.deadHeld) emit(`홈 튕김 삭제 보류 ${summary.deadHeld}행 — 카나리 미확인으로 삭제날짜를 찍지 않음(다음 실행 재판정)`);
   summary.douyinCarried = (summary.douyinDeferred || []).length;
   summary.xhsCarried = (summary.xhsDeferred || []).length;
   if (summary.xhsCarried) emit(`샤오홍슈 이월 ${summary.xhsCarried}행 미처리(정지) — 다음 실행(미완성만)에서 수집됩니다.`);
@@ -968,8 +1033,11 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
   // full 모드(본류)에서만: 탭 진입 직후 수집상태 데이터 영역을 비워 이번 실행 스탬프만 남긴다.
   // (재시도/최종 스윕 경로는 절대 clear 금지 — 스탬프 보존). clear 후 메모리 grid에는 옛 값이
   // 잔존하므로 full 모드에서는 grid의 수집상태 값을 신뢰하지 않는다(stampBlocked·스킵 판정 참고).
+  // 2.0.2: 탭 진입 즉시 비우지 않는다 — 쓰기 큐에 "첫 스탬프 flush 직전 1회 clear"로 등록(지연 clear).
+  // 0건 성공으로 끝난 탭은 이전 스탬프가 남는다(블리비 8월: 실패한 실행이 9/7 성공 기록을 지운 사고).
   if ((summary.runMode || 'full') === 'full') {
-    await S.clearColumn(sheets, spreadsheetId, tab, cols.collectedAt, headerRow + 2);
+    if (activeWriteQ) activeWriteQ.registerTab(spreadsheetId, tab, { col: cols.collectedAt, fromRow: headerRow + 2, toRow: Math.max(headerRow + 2, grid.length) });
+    else await S.clearColumn(sheets, spreadsheetId, tab, cols.collectedAt, headerRow + 2);
   }
 
   // 차단 회피: 순차 접근은 예측 가능한 봇 패턴 → 행 순서를 섞는다.
@@ -1023,11 +1091,13 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
     }
   } finally {
     // 정지로 중간에 빠져도 건너뛴 행의 이전 스탬프는 복원한다(비운 채 두면 '미수집'으로 보임).
+    // 2.0.2: 큐를 통해 쓴다 — 지연 clear가 있다면 복원값도 그 뒤에 기록된다.
     if (restore.length) {
-      try { await S.writeCells(sheets, spreadsheetId, tab, restore); } catch (err) {
+      try { await qWrite(sheets, spreadsheetId, tab, restore); } catch (err) {
         emit(`  [스탬프 복원 실패] [${hospName}] ${tab} ${restore.length}행 — ${err && err.message ? err.message : err}`);
       }
     }
+    await qFlush(emit, `${hospName}/${tab}`); // 탭 끝: 남은 배치 내보내기(실패는 로그·다음 탭 계속)
   }
   const skippedHere = summary.dySkippedFresh - skippedBefore;
   if (skippedHere) emit(`  · [${hospName}] ${tab} 도우인 ${skippedHere}행 건너뜀 — ${summary.douyinRefreshDays}일 내 수집됨·오래된 게시물(이전 스탬프 유지)`);
@@ -1076,6 +1146,7 @@ async function retryRowsOnce(rowsToRetry, { sheets, wins, today, emit, summary, 
         summary.errors.push(`${g.hospName}/${g.tab}!${r + 1}: ${err && err.message ? err.message : err}`);
       }
     }
+    await qFlush(emit, `재시도 ${g.hospName}/${g.tab}`);
   }
 }
 
@@ -1352,7 +1423,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       const again = await C.collectPost(wins.ensureXhs(), url).catch(() => null);
       await bumpXhsRequest(wins, summary, emit, control);
       if (again) res = again;
-      if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; }
+      if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; summary.homeBounceStreak = 0; summary.sessionCanaryOkAt = summary.sessionReqs || 0; } // 2.0.2: 정상 수집 = 세션 정상 증거
     }
 
     if (res.kind === 'token') {
@@ -1365,8 +1436,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
     if (res.kind === 'dead') {
       summary.loginStreak = 0; summary.unknownStreak = 0;
-      emit(`    [삭제판정] ${tag} — 명시 404(${res.detail || ''}) → 삭제`);
-      await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+      await deadVerdict({ res, where: '', wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, control, r });
       return;
     }
 
@@ -1422,8 +1492,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
           await bumpXhsRequest(wins, summary, emit, control);
           if (res.kind !== 'ok') {
             if (res.kind === 'dead') {
-              emit(`    [삭제판정] ${tag} — 새 세션에서 명시 404 → 삭제`);
-              await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+              await deadVerdict({ res, where: '새 세션에서 ', wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, control, r });
               return;
             }
             if (res.kind === 'token') { // 1.9.15
@@ -1472,8 +1541,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       res = await C.collectPost(wins.ensureXhs(), url).catch(() => ({ kind: 'unknown', detail: '재시도 실패' }));
       await bumpXhsRequest(wins, summary, emit, control);
       if (res.kind === 'dead') {
-        emit(`    [삭제판정] ${tag} — 재시도에서 명시 404 → 삭제`);
-        await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+        await deadVerdict({ res, where: '재시도에서 ', wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, control, r });
         return;
       }
       if (res.kind === 'token') {
@@ -1528,7 +1596,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
   // 삭제 재검증(isRecheck)인데 살아있음(ok) → 오삭제였던 것 → 삭제날짜 지우고 아래에서 수치 갱신.
   if (isRecheck && cols.deleted !== -1) {
-    await S.writeCell(sheets, spreadsheetId, tab, cols.deleted, rowNum, '');
+    await qWrite(sheets, spreadsheetId, tab, { col: cols.deleted, rowNum, value: '' });
     summary.undeleted = (summary.undeleted || 0) + 1;
     emit(`    [삭제복구] [${hospName}] ${tab}!${rowNum} (${pid}) 살아있음 → 삭제날짜 지움, 수치 갱신`);
   }
@@ -1577,8 +1645,10 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     pending.push({ col: cols.collectedAt, rowNum, value: S.nowStamp() });
   }
 
-  // 행 단위 배치 쓰기(좋아요/저장/댓글 + 아이디/팔로워/이름 + 수집상태) — 1콜.
-  await S.writeCells(sheets, spreadsheetId, tab, pending);
+  // 2.0.2: 행 단위 즉시 쓰기 → 쓰기 큐(60셀≈10행마다·탭 끝·실행 끝 배치 1콜). 관측은 위에서 이미 기록됨.
+  await qWrite(sheets, spreadsheetId, tab, pending);
+  // 2.0.2: 방금 열린 게시물을 카나리로 시딩 — 하드코딩 카나리 토큰 만료와 무관하게 "지금 열리는 링크"를 확보.
+  if (!isDy) { try { C.canarySeed(url); } catch (_) { /* 무시 */ } }
 
   if (changed.length) {
     emit(`    [갱신] [${hospName}] ${tab}!${rowNum} (${pid}) ${changed.join(', ')}`);
