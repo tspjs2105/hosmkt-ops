@@ -1103,6 +1103,18 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       : '게시물 아닌 링크(공유 링크 재복사)';
     summary.linkErrors++;
     emit(`    [링크오류] [${hospName}] ${tab}!${rowNum} (${pid}) 수치 유지 — ${reason}`);
+    if (prob === 'error_page') {
+      // 2.0.5: 404 페이지 주소가 링크 칸에 적힌 행 — 담당자가 읽을 문장으로. 수집상태 = '링크 재확인 필요',
+      // 그 오른쪽 칸에 사유. (9/16 실측 84행, 전부 6.기자단 — 대행사 납품 링크가 이미 죽어 있던 것)
+      noteObs('link_error', { detail: reason });
+      if (cols.collectedAt !== -1) {
+        await qWrite(sheets, spreadsheetId, tab, [
+          { col: cols.collectedAt, rowNum, value: '링크 재확인 필요' },
+          { col: cols.collectedAt + 1, rowNum, value: '샤오홍슈 404페이지 발견. 죽은 링크이니 새로운 주소를 주세요.' },
+        ]);
+      }
+      return;
+    }
     await stampLinkError({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, reason });
     return;
   }
