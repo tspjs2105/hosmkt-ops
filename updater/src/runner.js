@@ -1489,7 +1489,9 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   if (changed.length) {
     emit(`    [갱신] [${hospName}] ${tab}!${rowNum} (${pid}) ${changed.join(', ')}`);
   } else {
-    emit(`    [유지] [${hospName}] ${tab}!${rowNum} (${pid}) 변화 없음`);
+    // 2.0.5: 읽은 값을 같이 남긴다 — "스탬프만 있고 수치 없음"이 0/0/0 게시물인지 미수집인지 로그로 구분되게.
+    const fmt = (v) => (v === null || v === undefined ? '-' : v);
+    emit(`    [유지] [${hospName}] ${tab}!${rowNum} (${pid}) 변화 없음 (좋아요 ${fmt(live.like)} · 저장 ${fmt(live.save)} · 댓글 ${fmt(live.cmt)})`);
   }
 }
 

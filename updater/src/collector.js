@@ -17,7 +17,10 @@ const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'
 
 // 페이지에서 interactInfo + 작성자(user) 추출하는 스크립트 (브리프의 검증된 스크립트).
 // interactInfo를 찾은 동일 note 객체의 .user에서 author를 뽑는다. user 없으면 author:null.
-const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var info=null,usr=null;if(nd){if(nd[id]&&nd[id].note){info=nd[id].note.interactInfo;usr=nd[id].note.user;}if(!info){for(var k in nd){if(nd[k]&&nd[k].note&&nd[k].note.interactInfo){info=nd[k].note.interactInfo;usr=nd[k].note.user;break;}}}}if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search};return {status:'ok',likeRaw:(info.likedCount==null?null:String(info.likedCount)),saveRaw:(info.collectedCount==null?null:String(info.collectedCount)),cmtRaw:(info.commentCount==null?null:String(info.commentCount)),author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+// 2.0.5: 요청한 게시물 ID(경로 끝)와 같은 note만 읽는다. 종전에는 noteDetailMap에 그 ID가 없으면
+//   "아무 note나" 첫 항목을 읽었다 — 튕김/피드 페이지에서 남의 게시물 수치가 기입될 수 있는 구멍(도우인 1.9.5와 같은 부류).
+//   ID가 다르면 noinfo(otherNotes=맵에 있던 다른 note 수)로 돌려 상위가 튕김/삭제 판정을 하게 한다.
+const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var note=null,others=0;if(nd){if(nd[id]&&nd[id].note){note=nd[id].note;}else{for(var k in nd){var n=nd[k]&&nd[k].note;if(!n)continue;if(String(n.noteId||'')===id){note=n;break;}others++;}}}var info=note&&note.interactInfo,usr=note&&note.user;if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search,otherNotes:others};return {status:'ok',likeRaw:(info.likedCount==null?null:String(info.likedCount)),saveRaw:(info.collectedCount==null?null:String(info.collectedCount)),cmtRaw:(info.commentCount==null?null:String(info.commentCount)),author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
 
 // 샤오홍슈 프로필 페이지 — 小红书号(redId)/팔로워 추출.
 // userPageData / interactions가 Vue ref일 수 있어 _rawValue||value||자기자신 언랩 필수.
@@ -57,6 +60,15 @@ function parseCountOrNull(raw) {
   if (raw === null || raw === undefined) return null;
   if (String(raw).trim() === '') return null;
   return parseCount(raw);
+}
+
+// 2.0.5: 샤오홍슈 게시물 수치 — 게시물(interactInfo)이 정상 로드된 상태에서의 빈 값은 '미수집'이 아니라 0이다.
+// 실측: 샤오홍슈는 좋아요·저장·댓글이 0이면 값을 빈 문자열로 내려준다. 1.9.x(parseCount)는 0으로 적었고,
+// 2.0.0이 DB 규칙(null≠0)을 따르며 빈 값을 null로 바꾸자 0이 전부 '빈칸 유지'가 됐다(2.0.x 갱신 304건 중 0 기입 0건,
+// 1.9.x는 37건 중 5건). 이 함수는 interactInfo가 있는 ok 응답에만 쓴다 — 게시물이 안 열린 경우는 status가 ok가 아니다.
+function parseCountEmptyZero(raw) {
+  const v = parseCountOrNull(raw);
+  return v === null ? 0 : v;
 }
 
 // 도우인 페이지에서 좋아요/저장/댓글 raw textContent 추출.
@@ -629,13 +641,13 @@ async function collectPost(win, url) {
   if (res && res.status === 'ok') {
     // 2.0.0: 페이지에서 받은 원문 문자열을 여기서 환산한다.
     //  · 종전 parseInt는 '1.2만'을 1로 만들었다(실측 위험). parseCount가 万/亿/k 단위를 제대로 환산.
-    //  · 값 자체가 없으면 0이 아니라 null = 미수집. 시트는 null이면 기존 값을 유지하고,
-    //    서버로는 '수치 없음'으로 정직하게 올라간다(빈 값을 0으로 만들지 않는다).
+    // 2.0.5: ok = 요청한 게시물의 interactInfo를 읽은 상태. 여기서 빈 값은 샤오홍슈가 0을 빈 문자열로 주는 것이므로
+    //    0으로 기입한다(시트·DB 모두). '미수집(null)'은 게시물이 안 열린 경우(ok 아님)에만 해당한다.
     return {
       kind: 'ok',
-      like: parseCountOrNull(res.likeRaw),
-      save: parseCountOrNull(res.saveRaw),
-      cmt: parseCountOrNull(res.cmtRaw),
+      like: parseCountEmptyZero(res.likeRaw),
+      save: parseCountEmptyZero(res.saveRaw),
+      cmt: parseCountEmptyZero(res.cmtRaw),
       author: res.author || null,
     };
   }
@@ -893,6 +905,7 @@ module.exports = {
   unknownDetail,
   parseCount,
   parseCountOrNull,
+  parseCountEmptyZero,
   pickChromeUa,
   nextXhsPartition,
   nextDouyinPartition,
@@ -1017,6 +1030,28 @@ if (require.main === module) {
   assert.strictEqual(parseCount(null), 0, '기존 parseCount는 그대로(도우인 라벨=0 규칙 유지)');
   assert.ok(EXTRACT_SCRIPT.includes('likeRaw'), 'EXTRACT_SCRIPT가 원문을 반환');
   assert.ok(!EXTRACT_SCRIPT.includes('parseInt(info.likedCount'), '페이지 안에서 parseInt로 뭉개지 않음');
+
+  // 2.0.5: 게시물이 열린 상태(ok)의 빈 값은 0 — 샤오홍슈는 0을 ''로 준다. 단위 환산은 그대로.
+  assert.strictEqual(parseCountEmptyZero(''), 0, '빈 문자열 → 0');
+  assert.strictEqual(parseCountEmptyZero(null), 0, 'null(키 없음) → 0');
+  assert.strictEqual(parseCountEmptyZero('7'), 7);
+  assert.strictEqual(parseCountEmptyZero('1.2万'), 12000);
+  assert.strictEqual(parseCountOrNull(''), null, 'parseCountOrNull은 그대로(다른 호출부 규칙 유지)');
+  // 2.0.5: EXTRACT_SCRIPT는 요청한 ID의 note만 읽는다 — 다른 note로 폴백하는 코드가 없어야 한다.
+  {
+    const vm = require('vm');
+    const run = (path, map) => vm.runInNewContext(EXTRACT_SCRIPT, { location: { pathname: path, search: '', hostname: 'www.xiaohongshu.com' }, window: { __INITIAL_STATE__: { note: { noteDetailMap: map } } } });
+    const mine = { note: { noteId: 'aaa', interactInfo: { likedCount: '', collectedCount: '3', commentCount: '' }, user: { userId: 'u1' } } };
+    const theirs = { note: { noteId: 'bbb', interactInfo: { likedCount: '999', collectedCount: '999', commentCount: '999' }, user: { userId: 'u2' } } };
+    const r1 = run('/explore/aaa', { aaa: mine, bbb: theirs });
+    assert.strictEqual(r1.status, 'ok'); assert.strictEqual(r1.likeRaw, ''); assert.strictEqual(r1.saveRaw, '3'); assert.strictEqual(r1.author.userId, 'u1');
+    const r2 = run('/explore/aaa', { bbb: theirs });
+    assert.strictEqual(r2.status, 'noinfo', '요청 ID가 맵에 없으면 남의 note를 읽지 않는다'); assert.strictEqual(r2.otherNotes, 1);
+    const r3 = run('/explore/aaa', { xkey: mine });
+    assert.strictEqual(r3.status, 'ok', '키가 달라도 noteId가 같으면 내 note'); assert.strictEqual(r3.author.userId, 'u1');
+    const r4 = run('/explore', null);
+    assert.strictEqual(r4.status, 'noinfo'); assert.strictEqual(r4.otherNotes, 0);
+  }
 
   // 1.9.15: 300031 토큰 오류는 삭제가 아니다
   assert.strictEqual(classifyXhsNoinfo({ status: 'noinfo', path: '/404?source=/404/sec_UbKmhtnn?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2F6a1&error_code=300031&error_msg=Sorry' }).kind, 'token');
