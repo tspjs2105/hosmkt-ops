@@ -1179,6 +1179,12 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     (kind === 'douyin' && managed && managed.douyin);
   if (!supported) {
     summary.offTarget++;
+    // 2.0.2: 대상 외 플랫폼 행의 이전 스탬프는 지연 clear 뒤에 되살린다(도우인만 돌린 실행이 샤오홍슈 스탬프를
+    // 지우던 문제 — 9/16 실측: '대상 사이트: 도우인' 실행 후 XHS 행 수집상태 전부 빈칸).
+    if (restore && (summary.runMode || 'full') === 'full' && cols.collectedAt !== -1) {
+      const prev = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
+      if (prev) restore.push({ col: cols.collectedAt, rowNum: r + 1, value: prev });
+    }
     return;
   }
 
