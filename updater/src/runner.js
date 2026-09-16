@@ -97,12 +97,12 @@ async function bumpXhsRequest(wins, summary, emit, control, n = 1) {
   summary.sessionReqs = (summary.sessionReqs || 0) + n;
   if (summary.sessionReqs >= XHS_ROTATE_EVERY) {
     // 1.9.16: 상한에 걸리면 여기서 잠들지 않는다(실측 9/7: 33~38분 대기 3회, 그동안 도우인 행도 멈춤).
-    // 대신 '교체 대기' 표시만 두고, 다음 샤오홍슈 행에서 시간이 됐으면 교체, 아니면 그 행을 이월하고 계속 진행.
+    // 대신 '교체 대기' 표시만 두고, 다음 샤오홍슈 행에서 시간이 될 때까지 기다렸다 교체한다.
     const readyAt = xhsCapReadyAt(summary);
     if (readyAt > Date.now()) {
       if (!summary.xhsRotatePending) {
         const cap = Number(summary.sessionCapPerHour) > 0 ? Number(summary.sessionCapPerHour) : SESSION_CAP_PER_HOUR_DEFAULT;
-        emit(`    ⏸ 세션 생성 상한(시간당 ${cap}회) — ${Math.ceil((readyAt - Date.now()) / 60000)}분 뒤 교체 가능. 그동안 샤오홍슈 행은 이월, 도우인은 계속`);
+        emit(`    ⏸ 세션 생성 상한(시간당 ${cap}회) — ${Math.ceil((readyAt - Date.now()) / 60000)}분 뒤 교체 가능. 다음 샤오홍슈 행에서 대기 후 교체`);
       }
       summary.xhsRotatePending = true;
       summary.xhsCapReadyAt = readyAt;
@@ -121,44 +121,18 @@ function xhsCapReadyAt(summary) {
   return summary.rotationTimes[0] + 3600000;
 }
 
-// 1.9.16: 샤오홍슈 행 방문 직전 게이트. 교체 대기 중이면 — 시간이 됐으면 교체하고 true, 아니면 행을 이월(false).
-async function xhsRotateGate({ wins, summary, emit, control, spreadsheetId, tab, r, hospName, pid, url }) {
+// 샤오홍슈 행 방문 직전 게이트. 교체 대기 중이면 시간이 될 때까지 여기서 기다렸다가 교체한다(정지 유효).
+// 2.0.3: 이월 폐지 — 행을 뒤로 미루지 않고 그 자리에서 결과를 낸다("한 번에 싹 다").
+async function xhsRotateGate({ wins, summary, emit, control }) {
   if (!summary.xhsRotatePending) return true;
-  if (xhsCapReadyAt(summary) <= Date.now()) {
-    summary.xhsRotatePending = false;
-    await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기(대기 후)`);
-    return true;
+  const readyAt = xhsCapReadyAt(summary);
+  if (readyAt > Date.now()) {
+    emit(`    ⏸ 샤오홍슈 세션 교체 가능까지 ${Math.ceil((readyAt - Date.now()) / 60000)}분 대기(정지 버튼 유효)`);
+    await gatedSleep(readyAt - Date.now(), control);
   }
-  summary.xhsDeferred.push({ spreadsheetId, tab, r, hospName, url: url || null });
-  const n = summary.xhsDeferred.length;
-  if (n <= 3 || n % 50 === 0) emit(`    [이월] [${hospName}] ${tab}!${r + 1} (${pid}) 샤오홍슈 세션 교체 대기 — 실행 말미에 재방문 (누적 ${n}행)`);
-  return false;
-}
-
-// 1.9.16: 실행 말미 샤오홍슈 이월 처리 — 교체 가능 시각까지 대기(정지 유효) → 교체 → 재방문. 또 걸리면 반복.
-async function xhsDeferredPass(ctx) {
-  const { wins, summary, emit, control } = ctx;
-  for (let round = 0; summary.xhsDeferred.length; round++) {
-    await gate(control);
-    const readyAt = xhsCapReadyAt(summary);
-    if (summary.xhsRotatePending && readyAt > Date.now()) {
-      emit(`⏸ 샤오홍슈 이월 ${summary.xhsDeferred.length}행 — 세션 교체 가능까지 ${Math.ceil((readyAt - Date.now()) / 60000)}분 대기(정지 버튼 유효)`);
-      await gatedSleep(readyAt - Date.now(), control);
-    }
-    if (summary.xhsRotatePending) {
-      summary.xhsRotatePending = false;
-      await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기(대기 후)`);
-    }
-    const batch = summary.xhsDeferred;
-    summary.xhsDeferred = [];
-    emit(`샤오홍슈 이월 라운드 ${round + 1}: ${batch.length}행 재방문`);
-    try {
-      await retryRowsOnce(batch, ctx);
-    } catch (err) {
-      summary.xhsDeferred = batch.concat(summary.xhsDeferred);
-      throw err;
-    }
-  }
+  summary.xhsRotatePending = false;
+  await rotateWithCap(wins, summary, emit, control, `${XHS_ROTATE_EVERY}건 주기(대기 후)`);
+  return true;
 }
 
 // 1.9.13: 세션 교체 + 시간당 상한. 상한에 걸리면 가장 오래된 교체가 1시간을 넘길 때까지 대기(정지 유효).
@@ -252,24 +226,6 @@ async function gatedSleep(ms, control) {
   }
 }
 
-// 도우인 봇 퍼즐 감지 시 수집 창을 띄우고 사용자가 직접 풀기를 폴링 대기.
-// 해결되면 true, timeoutMs 초과면 false. 자동 풀이/우회 없음(감지·대기만). 5초 간격, gate로 정지 반응.
-async function waitDouyinPuzzle(win, { emit, notify, control, timeoutMs }) {
-  try { win.show(); } catch (_) { /* show 실패 무시 */ }
-  emit(`    ⚠ 도우인 봇 퍼즐 감지 — 수집 창에서 직접 풀어주세요(최대 ${Math.round(timeoutMs / 60000)}분 대기)`);
-  if (typeof notify === 'function') notify('도우인 퍼즐 해결 필요', '수집 창에서 봇 확인 퍼즐을 풀어주세요.');
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await gatedSleep(5000, control); // 5초 대기(정지 반응)
-    // 사용자가 창을 닫음 = "도우인 건너뛰기" 의사 → 대기 중단(무한 대기 방지).
-    if (win.isDestroyed()) {
-      emit('    도우인 창이 닫힘 — 퍼즐 대기 중단(도우인 건너뜀).');
-      return false;
-    }
-    if (!(await C.douyinPuzzlePresent(win))) return true;
-  }
-  return false;
-}
 
 // 1.9.15: '차단' 스탬프 함수 제거 — 판정 못 한 행에는 아무것도 쓰지 않는다(빈칸=미수집). 실패 사유는 확인불가/링크오류/로그인필요로 분리.
 
@@ -331,112 +287,50 @@ function forgetDyRedirect(summary, pid) {
   if (summary.dyRedirects && summary.dyRedirects[pid]) delete summary.dyRedirects[pid];
 }
 
-// 1.9.14: 도우인 퍼즐 대기 모드 진입(1회). 창은 띄워둔 채(사용자가 풀어야 함) 도우인 행은 이월하고
-// 샤오홍슈는 계속 돈다. 슬랙/OS 알림은 notify 콜백(main.js가 두 경로로 보냄).
 function douyinSessionTag(summary) {
   const mins = summary.dySessionStartAt ? Math.round((Date.now() - summary.dySessionStartAt) / 60000) : 0;
   return `세션 ${summary.dySessionReqs || 0}번째 요청 · 세션 시작 후 ${mins}분`;
 }
-function enterDouyinPause(wins, summary, emit, notify, where) {
+// 도우인 퍼즐이 풀릴 때까지 그 자리에서 대기(정지에만 반응). 알림 10분·30분·1시간·이후 매시간. 요청 없음(DOM 확인만).
+// 2.0.3: 이월 폐지 — 퍼즐이 뜬 링크에서 멈춰 기다렸다가 같은 링크를 다시 연다. 창을 닫으면 다시 띄워 그 링크를 연다.
+async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary, url }) {
+  const open = () => { const d = wins.ensureDouyin(); try { d.show(); } catch (_) { /* 무시 */ } return d; };
+  let dwin = open();
   summary.dyPuzzles++;
-  if (summary.douyinPaused) return;
-  summary.douyinPaused = true;
-  const dwin = wins.ensureDouyin();
-  if (dwin) { try { dwin.show(); } catch (_) { /* 무시 */ } }
-  emit(`⏸ 도우인 퍼즐 대기 모드 — ${where}. 도우인 행은 뒤로 미루고 샤오홍슈부터 진행 (${douyinSessionTag(summary)})`);
-  if (typeof notify === 'function') {
-    notify('도우인 퍼즐 해결 필요',
-      `수집 창에서 봇 확인 퍼즐을 풀어주세요. 풀릴 때까지 도우인 행은 뒤로 미루고 샤오홍슈부터 진행합니다. ` +
-      `(${douyinSessionTag(summary)}) 퍼즐이 안 풀리면 창에서 F5로 새로 받으세요.`, { slack: true });
-  }
-}
-function resumeDouyin(summary, emit, notify, where) {
-  if (!summary.douyinPaused) return;
-  summary.douyinPaused = false;
-  emit(`▶ 도우인 퍼즐 해결됨 — 도우인 수집 재개 (${where}, 이월 ${summary.douyinDeferred.length}행)`);
-  if (typeof notify === 'function') notify('도우인 퍼즐 해결됨', `도우인 수집을 재개합니다. (이월 ${summary.douyinDeferred.length}행)`, { slack: true });
-}
-function deferDouyinRow({ summary, emit, spreadsheetId, tab, r, hospName, pid, url }) {
-  summary.douyinDeferred.push({ spreadsheetId, tab, r, hospName, url: url || null });
-  const n = summary.douyinDeferred.length;
-  if (n <= 5 || n % 50 === 0) emit(`    [이월] [${hospName}] ${tab}!${r + 1} (${pid}) 도우인 퍼즐 대기 — 실행 말미에 재방문 (누적 ${n}행)`);
-}
-// 퍼즐 대기 중 도우인 행을 만나면: 창이 살아있고 퍼즐이 사라졌으면 즉시 재개(true), 아니면 이월(false).
-async function douyinPausedGate({ wins, summary, emit, notify, spreadsheetId, tab, r, hospName, pid, url }) {
-  if (!summary.douyinPaused) return true;
-  const dwin = wins.douyin && !wins.douyin.isDestroyed() ? wins.douyin : null;
-  if (dwin && !(await C.douyinPuzzlePresent(dwin))) {
-    resumeDouyin(summary, emit, notify, '진행 중 확인');
-    return true;
-  }
-  deferDouyinRow({ summary, emit, spreadsheetId, tab, r, hospName, pid, url });
-  return false;
-}
-// 퍼즐 상태를 판단할 수 있는 도우인 창 확보: 창이 살아있으면 그대로, 사용자가 닫았으면 새로 만들어
-// 게시물 하나(마지막 성공 URL 또는 이월 행 URL)를 열어둔다 — 빈 창은 '퍼즐 없음'으로 오판되므로.
-async function ensureDouyinProbe(wins, summary) {
-  if (wins.douyin && !wins.douyin.isDestroyed()) return wins.douyin;
-  const dwin = wins.ensureDouyin();
-  try { dwin.show(); } catch (_) { /* 무시 */ }
-  const first = (summary.douyinDeferred || []).find((d) => d && d.url);
-  const probe = summary.lastDouyinUrl || (first && first.url) || null;
-  if (probe) { try { await C.collectDouyinPost(dwin, probe); } catch (_) { /* 로드 실패는 무시 */ } }
-  return dwin;
-}
-// 실행 말미: 퍼즐이 풀릴 때까지 무기한 대기(정지에만 반응). 10분마다 알림 재발송. 요청 없음(DOM 확인만).
-async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary }) {
-  let dwin = await ensureDouyinProbe(wins, summary);
-  try { dwin.show(); } catch (_) { /* 무시 */ }
   const startedAt = Date.now();
-  // 1.9.16: 알림 간격 — 10분·30분·1시간, 그 뒤 1시간마다(실측: 밤새 대기 951분 동안 10분마다 95건 발송은 과함)
   const schedule = [10, 30, 60];
-  let nextIdx = 0;
-  let nextAtMin = schedule[0];
-  emit(`⏸ 도우인 이월 ${summary.douyinDeferred.length}행 — 퍼즐이 풀릴 때까지 대기(정지 전까지 무기한, 알림 10분·30분·1시간·이후 매시간)`);
+  let nextIdx = 0, nextAtMin = schedule[0];
+  emit(`⏸ 도우인 퍼즐 — 수집 창에서 풀어주세요. 풀릴 때까지 이 링크에서 대기(정지 전까지 무기한) (${douyinSessionTag(summary)})`);
+  if (typeof notify === 'function') notify('도우인 퍼즐 해결 필요', `수집 창에서 봇 확인 퍼즐을 풀어주세요. 풀리면 같은 링크부터 이어서 수집합니다. (${douyinSessionTag(summary)})`, { slack: true });
   for (;;) {
     await gatedSleep(5000, control);
-    if (!wins.douyin || wins.douyin.isDestroyed()) {
-      // 사용자가 창을 닫음 → 다시 띄워 게시물을 열고 퍼즐 상태 재확인(닫힘=포기로 보지 않는다: 이월분이 걸려 있음)
-      dwin = await ensureDouyinProbe(wins, summary);
+    if (!wins.douyin || wins.douyin.isDestroyed()) { // 사용자가 창을 닫음 → 다시 띄워 같은 링크를 열고 재확인
+      dwin = open();
+      try { await C.collectDouyinPost(dwin, url); } catch (_) { /* 로드 실패는 무시 */ }
       continue;
     }
-    if (!(await C.douyinPuzzlePresent(dwin))) return;
+    if (!(await C.douyinPuzzlePresent(dwin))) {
+      emit('▶ 도우인 퍼즐 해결됨 — 같은 링크 재접속');
+      if (typeof notify === 'function') notify('도우인 퍼즐 해결됨', '같은 링크부터 이어서 수집합니다.', { slack: true });
+      return;
+    }
     const mins = Math.round((Date.now() - startedAt) / 60000);
     if (mins >= nextAtMin) {
-      while (mins >= nextAtMin) { // 절전 등으로 시간이 훌쩍 지났으면 지나간 마크는 건너뛰고 1회만 알림
-        nextIdx += 1;
-        nextAtMin = nextIdx < schedule.length ? schedule[nextIdx] : nextAtMin + 60;
-      }
-      emit(`    … 도우인 퍼즐 대기 중 ${mins}분 (이월 ${summary.douyinDeferred.length}행)`);
-      if (typeof notify === 'function') notify('도우인 퍼즐 대기 중', `${mins}분째 대기 — 수집 창에서 퍼즐을 풀어주세요. (이월 ${summary.douyinDeferred.length}행)`, { slack: true });
+      while (mins >= nextAtMin) { nextIdx += 1; nextAtMin = nextIdx < schedule.length ? schedule[nextIdx] : nextAtMin + 60; }
+      emit(`    … 도우인 퍼즐 대기 중 ${mins}분`);
+      if (typeof notify === 'function') notify('도우인 퍼즐 대기 중', `${mins}분째 대기 — 수집 창에서 퍼즐을 풀어주세요.`, { slack: true });
     }
   }
 }
-// 실행 말미 이월 처리: 퍼즐 해결 대기 → 이월 행 재방문. 재방문 중 퍼즐이 또 뜨면 다시 이월되어 반복.
-async function douyinDeferredPass(ctx) {
-  const { wins, summary, emit, notify, control } = ctx;
-  for (let round = 0; summary.douyinDeferred.length; round++) {
-    await gate(control);
-    if (summary.douyinPaused) {
-      const dwin = await ensureDouyinProbe(wins, summary);
-      if (dwin && !(await C.douyinPuzzlePresent(dwin))) {
-        resumeDouyin(summary, emit, notify, '이월 처리 전 확인');
-      } else {
-        await waitDouyinPuzzleUntilSolved(wins, ctx);
-        resumeDouyin(summary, emit, notify, '이월 처리');
-      }
-    }
-    const batch = summary.douyinDeferred;
-    summary.douyinDeferred = [];
-    emit(`도우인 이월 라운드 ${round + 1}: ${batch.length}행 재방문`);
-    try {
-      await retryRowsOnce(batch, ctx);
-    } catch (err) {
-      // 정지/치명 오류: 아직 안 돈 행이 몇인지 모르므로 배치 전체를 이월 목록에 되돌려 '미처리' 집계가 줄지 않게 한다.
-      summary.douyinDeferred = batch.concat(summary.douyinDeferred);
-      throw err;
-    }
+// 퍼즐이 떠 있는 동안 기다렸다가 같은 링크를 다시 연다. 퍼즐이 없을 때까지 반복.
+async function douyinCollectThroughPuzzle(wins, url, ctx) {
+  let result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
+  while (await C.douyinPuzzlePresent(wins.ensureDouyin())) {
+    await waitDouyinPuzzleUntilSolved(wins, { ...ctx, url });
+    ctx.summary.dySessionReqs++;
+    result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
   }
+  return result;
 }
 
 // 1.9.13: 수집상태 '로그인필요 YYYY-MM-DD HH:mm' — 게시물 단위 로그인벽(세션 정상). 수치 유지.
@@ -548,13 +442,8 @@ async function run({ config, log, resume = false, journal = null, control = null
     dyRedirectDeleted: 0, // 3일 반복으로 삭제 확정한 수
     xhsRotatePending: false, // 1.9.16: 25건 도달했으나 시간당 상한으로 교체 대기 중
     xhsCapReadyAt: 0,
-    xhsDeferred: [], // 1.9.16: 교체 대기 중 이월된 샤오홍슈 행
-    xhsCarried: 0,
     dyRetrySkipped: 0, // 이전 실행에서도 리다이렉트였던 게시물 — 재시도 생략 수
     // 1.9.14: 도우인 퍼즐은 '차단'이 아니라 '사람 확인 요청' — 세션을 차단 처리하지 않는다.
-    douyinPaused: false, // 퍼즐 대기 중(도우인 행은 이월, 샤오홍슈는 계속)
-    douyinDeferred: [], // 퍼즐 대기로 이월된 도우인 행 [{spreadsheetId,tab,r,hospName}] — 실행 말미에 재방문
-    douyinCarried: 0, // 실행 종료까지 퍼즐 미해결로 남은 이월 행 수(다음 실행이 미수집으로 집어감)
     dyPuzzles: 0, // 이번 실행에서 퍼즐이 뜬 횟수
     dySessionReqs: 0, // 현재 도우인 게스트 세션에서 보낸 요청 수(퍼즐 규칙 실측용 로그)
     dySessionStartAt: 0, // 현재 도우인 세션 시작 시각(ms)
@@ -778,19 +667,12 @@ async function run({ config, log, resume = false, journal = null, control = null
         const dwin2 = wins.ensureDouyin();
         try { await C.collectDouyinPost(dwin2, lastDouyinUrl); } catch (_) { /* 통과 */ }
         if (await C.douyinPuzzlePresent(dwin2)) {
-          // 1.9.14: 1분만 기다리고, 안 풀리면 '차단'이 아니라 퍼즐 대기 모드(도우인 행 이월, 샤오홍슈 계속).
-          const solved = await waitDouyinPuzzle(dwin2, { emit, notify: null, control, timeoutMs: 60000 });
-          if (!solved) {
-            enterDouyinPause(wins, summary, emit, notify, '프리플라이트');
-          } else {
-            summary.dyPuzzles++;
-            emit('도우인 퍼즐 해결됨 — 수집 계속.');
-          }
+          await waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary, url: lastDouyinUrl }); // 2.0.3: 풀릴 때까지 대기
         } else {
           emit('도우인 퍼즐 — 새 게스트 세션에서는 없음, 수집 계속.');
         }
       }
-      if (!summary.douyinPaused) wins.closeDouyin();
+      wins.closeDouyin();
     }
 
     if (Array.isArray(retryList) && retryList.length) {
@@ -798,8 +680,6 @@ async function run({ config, log, resume = false, journal = null, control = null
       emit(`타겟 재시도 모드 — 실패 행 ${retryList.length}개만 처리.`);
       summary.retryRows = retryList.slice();
       await finalSweep({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
-      await xhsDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
-      await douyinDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
     } else {
     let monthIdx = 0;
     // 1.8.2: 전체 진행 표시용 — 이번 실행에서 돌 병원(약국/브랜드) 총수와 순번.
@@ -867,11 +747,7 @@ async function run({ config, log, resume = false, journal = null, control = null
         }
       }
     }
-    // (자동 최종 스윕 없음 — 규칙 C: 튕김은 행 단위로 즉시 판정. 재시도 큐 미사용)
-    // 1.9.16: 세션 교체 대기로 이월된 샤오홍슈 행 — 교체 가능해지면 재방문. 도우인 이월보다 먼저(퍼즐 대기는 무기한이므로).
-    await xhsDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
-    // 1.9.14: 퍼즐로 이월된 도우인 행 — 퍼즐이 풀릴 때까지 기다렸다가 재방문(정지 전까지).
-    await douyinDeferredPass({ sheets, wins, today, emit, summary, control, managed, authorCache, notify });
+    // (자동 최종 스윕 없음 — 규칙 C: 튕김은 행 단위로 즉시 판정. 2.0.3: 이월 없음 — 퍼즐·세션 대기는 그 행에서 처리)
     }
   } catch (err) {
     if (err && (err.code === 'XHS_BLOCKED' || err.code === 'XHS_RISK')) {
@@ -900,7 +776,7 @@ async function run({ config, log, resume = false, journal = null, control = null
     }
     if (activeWriteQ) {
       const w = activeWriteQ.stats;
-      emit(`시트 쓰기 요약: 셀 ${w.pushed} · API 호출 ${w.calls} · 지연 clear ${w.cleared}탭 · 실패 ${w.failed}셀`);
+      emit(`시트 쓰기 요약: 셀 ${w.pushed} · API 호출 ${w.calls} · 실패 ${w.failed}셀`);
       summary.sheetWrites = { ...w };
     }
     activeWriteQ = null;
@@ -917,14 +793,7 @@ async function run({ config, log, resume = false, journal = null, control = null
     obsCtx = null;
   }
 
-  // 1.9.14: 퍼즐 미해결로 남은 이월 행 — 시트엔 아무것도 안 썼으므로(미수집 상태) 다음 '미완성만' 실행이 집어간다.
   if (summary.deadHeld) emit(`홈 튕김 삭제 보류 ${summary.deadHeld}행 — 카나리 미확인으로 삭제날짜를 찍지 않음(다음 실행 재판정)`);
-  summary.douyinCarried = (summary.douyinDeferred || []).length;
-  summary.xhsCarried = (summary.xhsDeferred || []).length;
-  if (summary.xhsCarried) emit(`샤오홍슈 이월 ${summary.xhsCarried}행 미처리(정지) — 다음 실행(미완성만)에서 수집됩니다.`);
-  if (summary.douyinCarried) {
-    emit(`도우인 이월 ${summary.douyinCarried}행 미처리(퍼즐 미해결/정지) — 다음 실행(미완성만)에서 수집됩니다.`);
-  }
   if (summary.dyPuzzles || summary.dyRedirectCount) emit(`도우인 퍼즐 ${summary.dyPuzzles}회 · 확인불가 ${summary.dyUnverified}행 · 최근수집 건너뜀 ${summary.dySkippedFresh}행 · 리다이렉트 ${summary.dyRedirectCount || 0}(재시도 생략 ${summary.dyRetrySkipped}, 3일 반복 삭제 ${summary.dyRedirectDeleted})`);
   // 1.9.16: 리다이렉트 이력 정리 — 60일 넘게 안 본 항목 제거(state.json 비대 방지)
   try {
@@ -1001,9 +870,9 @@ async function processHospital({ sheets, wins, hosp, today, emit, summary, contr
     // 다음 탭이 도우인 탭이 아니면 도우인 창을 닫는다(영상 오디오/힙 해제). 다음 도우인 링크서 재생성.
     const nextTab = activeTabs[i + 1];
     // 1.9.14: 퍼즐 대기 중엔 창을 닫지 않는다(사용자가 풀어야 할 퍼즐 페이지).
-    if (!summary.douyinPaused && (!nextTab || !/도우인|douyin/i.test(nextTab))) wins.closeDouyin();
+    if (!nextTab || !/도우인|douyin/i.test(nextTab)) wins.closeDouyin();
   }
-  if (!summary.douyinPaused) wins.closeDouyin(); // 병원 종료 시에도 정리
+  wins.closeDouyin(); // 병원 종료 시에도 정리
   await flushObs(emit, true); // 2.0.0: 병원 단위로 모아 전송(quick: 서버 불통이면 건너뜀, 실패해도 outbox 보존)
 }
 
@@ -1033,12 +902,8 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
   // full 모드(본류)에서만: 탭 진입 직후 수집상태 데이터 영역을 비워 이번 실행 스탬프만 남긴다.
   // (재시도/최종 스윕 경로는 절대 clear 금지 — 스탬프 보존). clear 후 메모리 grid에는 옛 값이
   // 잔존하므로 full 모드에서는 grid의 수집상태 값을 신뢰하지 않는다(stampBlocked·스킵 판정 참고).
-  // 2.0.2: 탭 진입 즉시 비우지 않는다 — 쓰기 큐에 "첫 스탬프 flush 직전 1회 clear"로 등록(지연 clear).
-  // 0건 성공으로 끝난 탭은 이전 스탬프가 남는다(블리비 8월: 실패한 실행이 9/7 성공 기록을 지운 사고).
-  if ((summary.runMode || 'full') === 'full') {
-    if (activeWriteQ) activeWriteQ.registerTab(spreadsheetId, tab, { col: cols.collectedAt, fromRow: headerRow + 2, toRow: Math.max(headerRow + 2, grid.length) });
-    else await S.clearColumn(sheets, spreadsheetId, tab, cols.collectedAt, headerRow + 2);
-  }
+  // 2.0.3: 수집상태 열을 비우지 않는다. 방문한 행만 새 스탬프로 덮어쓰고, 안 간 행(대상 외 플랫폼·건너뜀)은 그대로 둔다.
+  // (종전 '탭 진입 시 clear'가 도우인만 돌린 실행에서 샤오홍슈 스탬프를 지우고, 수치만 남고 수집상태가 빈 행을 만들었다.)
 
   // 차단 회피: 순차 접근은 예측 가능한 봇 패턴 → 행 순서를 섞는다.
   // 각 행은 독립적이라 순서가 결과에 영향 없음(로그만 무순).
@@ -1071,14 +936,11 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
   // 1.8.2: 탭 내 행 진행 표시 — 5행마다·마지막에 카운터 emit(로그 폭증 방지).
   const rowTotal = rowIdx.length;
   let rowDone = 0;
-  // 1.9.14: 도우인 최근수집 건너뛰기 — full 모드는 탭 진입 시 수집상태 열을 비웠으므로, 건너뛴 행의
-  // 이전 스탬프를 되살려 둔다(집계 시트가 '미수집'으로 오해하지 않게). 탭 끝에 1콜로 배치 기입.
-  const restore = [];
   const skippedBefore = summary.dySkippedFresh;
   try {
     for (const r of rowIdx) {
       try {
-        await processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify, restore });
+        await processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify });
       } catch (err) {
         if (isFatal(err)) throw err;
         emit(`    [행 오류] [${hospName}] ${tab}!${r + 1} — ${err && err.message ? err.message : err}`);
@@ -1090,13 +952,6 @@ async function processTab({ sheets, wins, spreadsheetId, tab, today, emit, summa
       }
     }
   } finally {
-    // 정지로 중간에 빠져도 건너뛴 행의 이전 스탬프는 복원한다(비운 채 두면 '미수집'으로 보임).
-    // 2.0.2: 큐를 통해 쓴다 — 지연 clear가 있다면 복원값도 그 뒤에 기록된다.
-    if (restore.length) {
-      try { await qWrite(sheets, spreadsheetId, tab, restore); } catch (err) {
-        emit(`  [스탬프 복원 실패] [${hospName}] ${tab} ${restore.length}행 — ${err && err.message ? err.message : err}`);
-      }
-    }
     await qFlush(emit, `${hospName}/${tab}`); // 탭 끝: 남은 배치 내보내기(실패는 로그·다음 탭 계속)
   }
   const skippedHere = summary.dySkippedFresh - skippedBefore;
@@ -1166,7 +1021,7 @@ async function finalSweep(ctx) {
   }
 }
 
-async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify, restore = null }) {
+async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify }) {
   const row = grid[r] || [];
   const linkCell = row[cols.link];
   const url = S.cellUrl(linkCell);
@@ -1179,12 +1034,6 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     (kind === 'douyin' && managed && managed.douyin);
   if (!supported) {
     summary.offTarget++;
-    // 2.0.2: 대상 외 플랫폼 행의 이전 스탬프는 지연 clear 뒤에 되살린다(도우인만 돌린 실행이 샤오홍슈 스탬프를
-    // 지우던 문제 — 9/16 실측: '대상 사이트: 도우인' 실행 후 XHS 행 수집상태 전부 빈칸).
-    if (restore && (summary.runMode || 'full') === 'full' && cols.collectedAt !== -1) {
-      const prev = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
-      if (prev) restore.push({ col: cols.collectedAt, rowNum: r + 1, value: prev });
-    }
     return;
   }
 
@@ -1279,20 +1128,17 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // 1.9.14: 도우인 최근수집 건너뛰기(full 모드, 재시도/이월 경로 제외). 이전 스탬프가 성공 타임스탬프이고
   // douyinRefreshDays 이내이며 게시일이 douyinRecentDays보다 오래됐으면 방문하지 않고 스탬프만 복원.
   // (게시일 해석 불가·빈칸은 '최근'으로 보고 방문.) 종전 전량 재방문 대비 요청량을 크게 줄여 퍼즐 빈도를 낮춘다.
-  if (isDy && mode === 'full' && restore && summary.douyinRefreshDays > 0 && cols.collectedAt !== -1) {
+  if (isDy && mode === 'full' && summary.douyinRefreshDays > 0 && cols.collectedAt !== -1) {
     const prev = String((row[cols.collectedAt] && row[cols.collectedAt].value) || '').trim();
     const postedRaw = cols.postedAt !== -1 ? (row[cols.postedAt] && row[cols.postedAt].value) : '';
     if (douyinSkipFresh({ prev, postedRaw, refreshDays: summary.douyinRefreshDays, recentDays: summary.douyinRecentDays })) {
-      restore.push({ col: cols.collectedAt, rowNum, value: prev });
-      summary.dySkippedFresh++;
+      summary.dySkippedFresh++; // 2.0.3: 열을 비우지 않으므로 복원 불필요
       return;
     }
   }
 
-  // 1.9.14: 퍼즐 대기 중이면 도우인 행은 이월(창의 퍼즐이 사라졌으면 즉시 재개). 시트 쓰기 없음.
-  if (isDy && !(await douyinPausedGate({ wins, summary, emit, notify, spreadsheetId, tab, r, hospName, pid, url }))) return;
-  // 1.9.16: 샤오홍슈 세션 교체 대기 중이면 이월(시간이 됐으면 여기서 교체하고 진행).
-  if (!isDy && !(await xhsRotateGate({ wins, summary, emit, control, spreadsheetId, tab, r, hospName, pid, url }))) return;
+  // 샤오홍슈 세션 교체 대기 중이면 여기서 기다렸다 교체하고 진행(2.0.3: 이월 없음).
+  if (!isDy) await xhsRotateGate({ wins, summary, emit, control });
 
   // 창이 닫혀 있으면 ensure*()가 새 창을 만들어 계속 — 세션은 파티션에 있어 유지됨.
   // 규칙 2: 도우인 → 도우인 전용 창으로 수집 (dead 판정 없음)
@@ -1358,25 +1204,14 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
   // 1.9.14: 도우인 수집 실패 처리.
   //   퍼즐 → 자리에 있으면 바로 풀도록 1분 대기 → 풀리면 같은 URL 재수집.
-  //          안 풀리면 '차단'이 아니라 퍼즐 대기 모드: 이 행과 이후 도우인 행을 이월하고 샤오홍슈를 계속.
+  //          2.0.3: 풀릴 때까지 그 행에서 대기 후 같은 링크 재접속.
   //          (종전: 1분 뒤 세션 차단 처리 + 남은 도우인 행 전부 방문 없이 '차단' 스탬프 → 시트 오염)
   //   퍼즐 아님(unknown) → 같은 세션 1회 재시도 → 여전히 실패면 '확인불가' 스탬프(수치 유지). 차단 아님.
   if (isDy && result.kind !== 'ok') {
-    const dwin = wins.ensureDouyin();
-    if (await C.douyinPuzzlePresent(dwin)) {
+    if (await C.douyinPuzzlePresent(wins.ensureDouyin())) {
       emit(`    ⚠ [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 퍼즐 (${douyinSessionTag(summary)})`);
-      const solved = await waitDouyinPuzzle(dwin, { emit, notify: null, control, timeoutMs: 60000 });
-      if (solved) {
-        summary.dyPuzzles++;
-        emit(`    도우인 퍼즐 해결됨 — 재수집`);
-        summary.dySessionReqs++;
-        result = await C.collectDouyinPost(dwin, url).catch(() => ({ kind: 'unknown' }));
-      }
-      if (!solved || (result.kind !== 'ok' && await C.douyinPuzzlePresent(dwin))) {
-        enterDouyinPause(wins, summary, emit, notify, `${hospName} ${tab}!${rowNum}`);
-        deferDouyinRow({ summary, emit, spreadsheetId, tab, r, hospName, pid, url });
-        return;
-      }
+      await waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary, url });
+      result = await douyinCollectThroughPuzzle(wins, url, { emit, notify, control, summary });
     }
     if (result.kind === 'redirected') {
       // 퍼즐 해결 후 재수집이 남의 페이지로 튕김 → 위와 같은 의심삭제 처리(수치·삭제날짜 기록 없음).
@@ -1390,13 +1225,8 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       emit(`    ↻ [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 수치 못 읽음 — 1회 재시도`);
       await C.humanSleep();
       summary.dySessionReqs++;
-      result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
+      result = await douyinCollectThroughPuzzle(wins, url, { emit, notify, control, summary }); // 2.0.3: 퍼즐이면 대기 후 같은 링크
       if (result.kind !== 'ok') {
-        if (await C.douyinPuzzlePresent(wins.ensureDouyin())) {
-          enterDouyinPause(wins, summary, emit, notify, `${hospName} ${tab}!${rowNum}`);
-          deferDouyinRow({ summary, emit, spreadsheetId, tab, r, hospName, pid, url });
-          return;
-        }
         summary.dyUnverified++;
         let where = '';
         try { where = result.finalUrl ? new URL(result.finalUrl).pathname.slice(0, 40) : ''; } catch (_) { where = ''; }

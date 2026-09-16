@@ -482,27 +482,10 @@ async function writeCell(sheets, spreadsheetId, tabTitle, colIdx, rowNum1Based, 
 
 // 여러 셀 일괄 쓰기(RAW). cells=[{col,rowNum,value}]. 빈 배열이면 no-op.
 // 행 단위 쓰기를 1콜로 묶어 쿼터·왕복을 줄인다.
-// 2.0.2: clear={col, fromRow, toRow} 를 주면 그 열 구간을 같은 batchUpdate 안에서 비운다 — 별도 clear 호출이
-// 없으므로 "clear는 됐는데 write는 실패" 나 "타임아웃난 clear가 뒤늦게 실행돼 방금 쓴 스탬프를 지움"이 불가능.
-// 겹치는 셀은 열 배열에 합쳐 넣고 개별 range에서 뺀다(같은 요청 안 range 적용 순서에 기대지 않음).
-async function writeCells(sheets, spreadsheetId, tabTitle, cells, clear = null) {
+async function writeCells(sheets, spreadsheetId, tabTitle, cells) {
   if (!cells || !cells.length) return [];
-  let rest = cells;
   const data = [];
-  if (clear && clear.col != null && clear.col !== -1 && clear.toRow >= clear.fromRow) {
-    const n = clear.toRow - clear.fromRow + 1;
-    const colVals = new Array(n).fill('');
-    rest = [];
-    for (const c of cells) {
-      if (c.col === clear.col && c.rowNum >= clear.fromRow && c.rowNum <= clear.toRow) colVals[c.rowNum - clear.fromRow] = c.value;
-      else rest.push(c);
-    }
-    data.push({
-      range: `${quoteSheetName(tabTitle)}!${colToA1(clear.col)}${clear.fromRow}:${colToA1(clear.col)}${clear.toRow}`,
-      values: colVals.map((v) => [v]),
-    });
-  }
-  for (const c of rest) data.push({
+  for (const c of cells) data.push({
     range: `${quoteSheetName(tabTitle)}!${colToA1(c.col)}${c.rowNum}`,
     values: [[c.value]],
   });
@@ -514,12 +497,6 @@ async function writeCells(sheets, spreadsheetId, tabTitle, cells, clear = null) 
 }
 
 // 한 열의 데이터 영역(fromRow1Based부터 끝까지) 값 비우기(서식 유지).
-async function clearColumn(sheets, spreadsheetId, tabTitle, colIdx, fromRow1Based) {
-  const col = colToA1(colIdx);
-  const range = `${quoteSheetName(tabTitle)}!${col}${fromRow1Based}:${col}`;
-  await withRetry(() => sheets.spreadsheets.values.clear({ spreadsheetId, range }), 'clearColumn', WRITE_TIMEOUT_MS);
-  return range;
-}
 
 module.exports = {
   parseLooseDate,
@@ -555,7 +532,6 @@ module.exports = {
   cellUrl,
   writeCell,
   writeCells,
-  clearColumn,
 };
 
 // ---------- 셀프테스트 ----------
@@ -764,22 +740,5 @@ if (require.main === module) {
   assert.strictEqual(nowStamp(new Date(2026, 6, 5, 9, 3)), '2026-07-05 09:03');
   assert.strictEqual(nowStamp(new Date(2026, 11, 25, 14, 30)), '2026-12-25 14:30');
 
-  // 2.0.2: writeCells의 clear 동봉 — 열 구간 배열에 스탬프를 합치고 개별 range에서 제외한다
-  (async () => {
-    let captured = null;
-    const fake = { spreadsheets: { values: { batchUpdate: async (req) => { captured = req.requestBody.data; return {}; } } } };
-    await writeCells(fake, 'SID', '6.기자단', [
-      { col: 9, rowNum: 5, value: '2026-09-15 17:00' }, // 스탬프(구간 안)
-      { col: 3, rowNum: 5, value: 120 },                // 수치
-      { col: 9, rowNum: 99, value: 'x' },               // 스탬프(구간 밖) → 개별 range
-    ], { col: 9, fromRow: 3, toRow: 10 });
-    assert.strictEqual(captured.length, 3, '열 구간 1 + 개별 2');
-    assert.strictEqual(captured[0].range, "'6.기자단'!J3:J10");
-    assert.strictEqual(captured[0].values.length, 8);
-    assert.deepStrictEqual(captured[0].values[2], ['2026-09-15 17:00'], '5행 스탬프가 구간 배열에 합쳐짐');
-    assert.deepStrictEqual(captured[0].values[0], [''], '나머지는 빈 문자열(=지움)');
-    assert.ok(!captured.slice(1).some((d) => d.range === "'6.기자단'!J5"), '겹치는 셀은 개별 range에서 제외');
-    assert.ok(captured.slice(1).some((d) => d.range === "'6.기자단'!J99"));
-    console.log('sheets.js 셀프테스트 통과');
-  })().catch((e) => { console.error(e); process.exit(1); });
+  console.log('sheets.js 셀프테스트 통과');
 }
