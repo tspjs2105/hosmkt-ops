@@ -1479,7 +1479,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   if (cols.authorId !== -1 || cols.follower !== -1 || cols.authorName !== -1) {
     try {
       await updateAuthorCells({
-        wins, row, rowNum, cols,
+        wins, row, rowNum, cols, emit,
         author: res.author || null, url, control, summary, authorCache, changed, pending,
       });
     } catch (e) {
@@ -1519,7 +1519,10 @@ function pushAuthorCol(pending, colIdx, rowNum, existingRaw, next, label, change
 }
 
 // 작성자 아이디/팔로워/이름 수집·기록(pending에 push). 프로필 방문은 run당 작성자별 1회(authorCache).
-async function updateAuthorCells({ wins, row, rowNum, cols, author, url, control, summary, authorCache, changed, pending }) {
+// 2.0.5: emit을 받는다. 1.9.12(9/3)부터 아래 bumpXhsRequest(…, emit, …)가 이 함수 밖의 emit을 참조해
+//   ReferenceError → 호출부 try/catch가 삼킴 → 작성자별 첫 방문 행은 아이디·팔로워·이름이 전부 안 적혔다
+//   (프로필은 캐시에 들어가므로 같은 작성자의 2번째 행부터만 기입됨 — 실측: 갱신 184행 중 아이디 23·이름 1).
+async function updateAuthorCells({ wins, row, rowNum, cols, emit, author, url, control, summary, authorCache, changed, pending }) {
   if (!author) return; // dead/unknown은 애초에 여기 안 옴. author 없으면 기록 안 함.
 
   const isDy = C.isDouyin(url);
