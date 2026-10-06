@@ -778,6 +778,9 @@ async function run({ config, log, resume = false, journal = null, control = null
       const w = activeWriteQ.stats;
       emit(`시트 쓰기 요약: 셀 ${w.pushed} · API 호출 ${w.calls} · 실패 ${w.failed}셀`);
       summary.sheetWrites = { ...w };
+      // 2.0.6: 배치 쓰기 실패는 행 오류 목록에 안 잡혀 UI엔 "오류 3건"으로만 보였다(10/6 실측: 347셀 전부 실패인데 화면은 3건).
+      //   실패 셀이 있으면 오류 목록 맨 앞에 한 줄로 올려 사용자가 바로 보게 한다.
+      if (w.failed > 0) summary.errors.unshift(`시트 쓰기 실패 ${w.failed}셀 / ${w.pushed}셀 — 시트 공유(편집자) 또는 보호 범위 확인${w.calls === 0 ? ' (성공한 쓰기 0건: 서비스 계정 공유 누락 의심)' : ''}`);
     }
     activeWriteQ = null;
     // 2.0.0: 남은 관측을 마지막으로 내보내고 상태를 요약에 싣는다. 못 보낸 건 outbox에 그대로 남는다.
