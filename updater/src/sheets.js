@@ -56,6 +56,7 @@ function detectColumns(rowLabels) {
     authorName: find(eq('이름')),
     collectedAt: find(startsWith('수집상태')),
     postedAt: find((l) => l.includes('게시일')), // 1.9.14: 최초게시일/게시일 — 도우인 최근 게시물 우선 판정용
+    width: rowLabels.length, // 2.0.7: 헤더 열 수 — 이 너머는 시트에 열이 없을 수 있다(10/7 온리프 6.기자단 K열 쓰기로 배치 238셀 전멸)
   };
 }
 

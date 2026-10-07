@@ -19,7 +19,7 @@ function createWriteQueue({ sheets, S, emit, flushEvery = FLUSH_EVERY }) {
   const groups = new Map();   // key → { spreadsheetId, tab, cells: [] }
   let size = 0;
   let flushing = null;        // 동시 flush 방지
-  const stats = { pushed: 0, calls: 0, failed: 0 };
+  const stats = { pushed: 0, calls: 0, failed: 0, lastError: '' };
 
   async function push(spreadsheetId, tab, cells) {
     const arr = Array.isArray(cells) ? cells : [cells];
@@ -39,8 +39,18 @@ function createWriteQueue({ sheets, S, emit, flushEvery = FLUSH_EVERY }) {
   }
 
   async function flushGroup(g) {
-    await S.writeCells(sheets, g.spreadsheetId, g.tab, g.cells);
-    stats.calls += 1;
+    // 2.0.7: 셀 하나가 잘못돼도(범위 밖 열 등 400 'Invalid data[N]') 배치 전체를 잃지 않는다 —
+    //   그 셀만 빼고 즉시 재시도(최대 5번). 10/7 실측: K열 1셀 때문에 60셀 배치가 두 번 실패 → 238셀 유실.
+    for (let attempt = 0; ; attempt++) {
+      try { await S.writeCells(sheets, g.spreadsheetId, g.tab, g.cells); stats.calls += 1; return; } catch (err) {
+        const m = /Invalid data\[(\d+)\]/.exec(err && err.message ? err.message : '');
+        if (!m || attempt >= 5 || !g.cells[Number(m[1])]) throw err;
+        const bad = g.cells.splice(Number(m[1]), 1)[0];
+        stats.failed += 1; stats.lastError = err.message;
+        log(`  [시트 쓰기 제외] ${g.tab} col${bad.col + 1}!${bad.rowNum} — ${err.message.slice(0, 120)} → 그 셀만 빼고 재시도`);
+        if (!g.cells.length) return;
+      }
+    }
   }
 
   async function flush() {
@@ -62,7 +72,7 @@ function createWriteQueue({ sheets, S, emit, flushEvery = FLUSH_EVERY }) {
             log(`  [시트 쓰기 지연] ${g.tab} ${g.cells.length}셀 — ${err && err.message ? err.message : err} → 다음 배치에서 재시도`);
             continue;
           }
-          stats.failed += g.cells.length;
+          stats.failed += g.cells.length; stats.lastError = err && err.message ? err.message : String(err);
           log(`  [시트 쓰기 실패] ${g.tab} ${g.cells.length}셀 — ${err && err.message ? err.message : err}`);
           if (!firstErr) firstErr = err;
         }
@@ -111,6 +121,16 @@ if (require.main === module) {
     assert.strictEqual(q.pendingCount(), 0, '두 번째 실패면 제거(무한 재시도 금지)');
     assert.strictEqual(q.stats.failed, 1);
 
+    // 2.0.7: 'Invalid data[N]' → 그 셀만 제외하고 나머지는 기록
+    {
+      const got = [];
+      const S2 = { writeCells: async (_s, _sid, _tab, cells) => { const i = cells.findIndex((c) => c.col === 99); if (i !== -1) throw new Error(`Invalid data[${i}]: Range ('T'!CV1) exceeds grid limits. Max rows: 1002, max columns: 10`); got.push(cells.map((c) => c.col)); } };
+      const q2 = createWriteQueue({ sheets: {}, S: S2, emit: () => {}, flushEvery: 100 });
+      await q2.push('A', 'T', [{ col: 1, rowNum: 1, value: 'a' }, { col: 99, rowNum: 1, value: 'bad' }, { col: 2, rowNum: 1, value: 'b' }]);
+      await q2.flush();
+      assert.deepStrictEqual(got, [[1, 2]], '잘못된 셀만 빼고 나머지 기록');
+      assert.strictEqual(q2.stats.failed, 1); assert.ok(/exceeds grid/.test(q2.stats.lastError));
+    }
     console.log('write-queue.js 셀프테스트 통과');
   })().catch((e) => { console.error(e); process.exit(1); });
 }

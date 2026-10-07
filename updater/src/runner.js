@@ -780,7 +780,7 @@ async function run({ config, log, resume = false, journal = null, control = null
       summary.sheetWrites = { ...w };
       // 2.0.6: 배치 쓰기 실패는 행 오류 목록에 안 잡혀 UI엔 "오류 3건"으로만 보였다(10/6 실측: 347셀 전부 실패인데 화면은 3건).
       //   실패 셀이 있으면 오류 목록 맨 앞에 한 줄로 올려 사용자가 바로 보게 한다.
-      if (w.failed > 0) summary.errors.unshift(`시트 쓰기 실패 ${w.failed}셀 / ${w.pushed}셀 — 시트 공유(편집자) 또는 보호 범위 확인${w.calls === 0 ? ' (성공한 쓰기 0건: 서비스 계정 공유 누락 의심)' : ''}`);
+      if (w.failed > 0) summary.errors.unshift(`시트 쓰기 실패 ${w.failed}셀 / ${w.pushed}셀 — ${w.lastError || '원인 미상'}${w.calls === 0 ? ' (성공한 쓰기 0건: 서비스 계정 편집자 공유 누락 의심)' : ''}`);
     }
     activeWriteQ = null;
     // 2.0.0: 남은 관측을 마지막으로 내보내고 상태를 요약에 싣는다. 못 보낸 건 outbox에 그대로 남는다.
@@ -1111,10 +1111,13 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       // 그 오른쪽 칸에 사유. (9/16 실측 84행, 전부 6.기자단 — 대행사 납품 링크가 이미 죽어 있던 것)
       noteObs('link_error', { detail: reason });
       if (cols.collectedAt !== -1) {
-        await qWrite(sheets, spreadsheetId, tab, [
-          { col: cols.collectedAt, rowNum, value: '링크 재확인 필요' },
-          { col: cols.collectedAt + 1, rowNum, value: '샤오홍슈 404페이지 발견. 죽은 링크이니 새로운 주소를 주세요.' },
-        ]);
+        // 2.0.7: 오른쪽 칸은 헤더가 거기까지 있을 때만(예: 비고 열). 헤더가 수집상태에서 끝나면 시트에 그 열이 없어
+        //   "Range exceeds grid limits"로 배치 전체가 실패한다(10/7 온리프 6.기자단, 238셀) → 수집상태 한 칸에 합쳐 쓴다.
+        const note = '샤오홍슈 404페이지 발견. 죽은 링크이니 새로운 주소를 주세요.';
+        const hasRight = cols.collectedAt + 1 < (cols.width || 0);
+        await qWrite(sheets, spreadsheetId, tab, hasRight
+          ? [{ col: cols.collectedAt, rowNum, value: '링크 재확인 필요' }, { col: cols.collectedAt + 1, rowNum, value: note }]
+          : [{ col: cols.collectedAt, rowNum, value: `링크 재확인 필요 — ${note}` }]);
       }
       return;
     }
