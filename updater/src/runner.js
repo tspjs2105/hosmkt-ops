@@ -344,24 +344,60 @@ async function stampLoginRequired({ sheets, spreadsheetId, tab, cols, row, rowNu
   await qWrite(sheets, spreadsheetId, tab, { col: cols.collectedAt, rowNum, value: `로그인필요 ${S.nowStamp()}` });
 }
 
+// 2.0.8: 샤오홍슈 404는 하루 한 번으로 삭제를 확정하지 않는다.
+//   실측(엠레드 10월 KOC, 10/23·25·28): 살아 있는 글이 게스트에게 `/explore?source=404`로 나왔다가 이틀 뒤 정상 수집되는
+//   일이 반복됐고 삭제날짜가 세 번 찍혔다(담당자가 지워도 다시 생김). 도우인 리다이렉트 3일 규칙과 같은 틀:
+//   첫날 → 확인불가 '404 1일째(삭제 추정)'. 다른 날 또 404 → 모바일(별도 세션)로 확인해 /404면 삭제, 글이 보이면 삭제 아님.
+//   정상 수집되면 이력을 지운다. 이력은 summary.dyRedirects['xhs:'+noteId]에 두어 state.json에 함께 보존된다.
+async function xhsDeadConfirm({ label, tag, wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, r }) {
+  const rec = noteDyRedirect(summary, 'xhs:' + pid, today);
+  if (rec.days.length < 2) {
+    summary.xhsDeadHeld = (summary.xhsDeadHeld || 0) + 1;
+    if (r != null) summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+    emit(`    [의심삭제] ${tag} — ${label} → 404 ${rec.days.length}일째, 삭제 보류(다음 실행 재확인)`);
+    await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `404 ${rec.days.length}일째(삭제 추정, 다음 실행 재확인)`, obsKind: 'unverified' });
+    return;
+  }
+  summary.mobileProbes = (summary.mobileProbes || 0) + 1;
+  if (summary.mobileProbes > 25) { wins.closeMobile(); summary.mobileProbes = 1; }
+  const url = S.cellUrl(row[cols.link]);
+  const verdict = url ? await C.confirmDeletedMobile(wins.ensureMobile(), url).catch(() => 'unknown') : 'unknown';
+  if (verdict === 'deleted') {
+    emit(`    [삭제판정] ${tag} — ${label}, ${rec.days.length}일 반복(${rec.days.slice(-3).join(',')}) + 모바일 /404 → 삭제`);
+    await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+    return;
+  }
+  summary.xhsDeadHeld = (summary.xhsDeadHeld || 0) + 1;
+  if (r != null) summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+  if (verdict === 'alive') {
+    forgetDyRedirect(summary, 'xhs:' + pid);
+    emit(`    [확인불가] ${tag} 수치 유지 — 웹 404 ${rec.days.length}일 반복이나 모바일에서 글이 보임 → 삭제 아님(게스트 차단/토큰 의심)`);
+    await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: '웹 404 반복, 모바일 정상 표출 — 삭제 아님', obsKind: 'unverified' });
+    return;
+  }
+  emit(`    [확인불가] ${tag} 수치 유지 — ${label}, 404 ${rec.days.length}일째이나 모바일 판정 불가 → 삭제 보류`);
+  await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `404 ${rec.days.length}일째, 모바일 판정 불가 삭제보류`, obsKind: 'unverified' });
+}
+
 // 2.0.2: 'dead' 결과의 최종 판정. 명시 신호(/404 경로·errorCode)는 그대로 삭제. 홈 튕김(/, /explore)은
 // 세션이 흔들릴 때도 나오므로(9/15 실측: 카나리 전멸 상태에서 402행 탭이 줄줄이 '명시 404(/)') 카나리가
 // 정상일 때만 삭제로 확정하고, 아니면 확인불가(수치 유지·삭제 보류)로 남긴다.
 async function deadVerdict({ res, where, wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, control, r }) {
   const tag = `[${hospName}] ${tab}!${rowNum} (${pid})`;
   if (res.explicit !== false) { // explicit === true 또는 구형 결과(필드 없음) → 종전 규칙
-    emit(`    [삭제판정] ${tag} — ${where}명시 404(${res.detail || ''}) → 삭제`);
-    await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+    await xhsDeadConfirm({ label: `${where}명시 404(${res.detail || ''})`, tag, wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, r });
     return;
   }
   // 홈 튕김 — 카나리로 세션 상태 확인. 최근 확인 결과는 연속 홈 튕김 2건까지만 재사용(세션이 방금 흔들렸을 수
   // 있으므로), 그 이상이면 요청을 써서라도 새로 확인한다(캐시만 믿고 줄줄이 삭제날짜 찍는 사고 방지).
   summary.homeBounceStreak = (summary.homeBounceStreak || 0) + 1;
-  const useCache = canaryRecentlyOk(summary) && summary.homeBounceStreak <= 2;
-  const c = useCache ? { status: 'ok', cached: true } : await checkCanary(wins, summary, emit, control);
+  // 2.0.8: 최근 10분 안에 "다른 게시물로 이동"이 있었으면 위험제어 구간으로 보고 홈 튕김 삭제를 보류한다
+  //   (10/28·10/30 실측: 남의 수치 기입과 홈 튕김 '삭제'가 같은 구간에서 연달아 나옴 — 산 글에 삭제날짜 위험).
+  const riskRecent = summary.xhsRedirectAt && Date.now() - summary.xhsRedirectAt < 10 * 60000;
+  const useCache = !riskRecent && canaryRecentlyOk(summary) && summary.homeBounceStreak <= 2;
+  const c = riskRecent ? { status: 'risk' } : (useCache ? { status: 'ok', cached: true } : await checkCanary(wins, summary, emit, control));
   if (c.status === 'ok') {
-    emit(`    [삭제판정] ${tag} — ${where}${res.detail || '홈 튕김'} + 카나리 정상${c.cached ? '(최근)' : ''} → 삭제`);
-    await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid });
+    await xhsDeadConfirm({ label: `${where}${res.detail || '홈 튕김'} + 카나리 정상${c.cached ? '(최근)' : ''}`, tag, wins, sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, summary, emit, hospName, pid, r });
     return;
   }
   summary.deadHeld = (summary.deadHeld || 0) + 1;
@@ -796,6 +832,8 @@ async function run({ config, log, resume = false, journal = null, control = null
     obsCtx = null;
   }
 
+  if (summary.xhsDeadHeld) emit(`샤오홍슈 404 삭제 보류 ${summary.xhsDeadHeld}행 — 하루 한 번의 404로는 삭제날짜를 찍지 않음(2.0.8, 다른 날 반복 + 모바일 확인 후 확정)`);
+  if (summary.xhsRedirects) emit(`샤오홍슈 다른 게시물로 이동 ${summary.xhsRedirects}건 — 남의 수치 기입 차단(2.0.8), 해당 행은 확인불가 또는 재시도 성공`);
   if (summary.deadHeld) emit(`홈 튕김 삭제 보류 ${summary.deadHeld}행 — 카나리 미확인으로 삭제날짜를 찍지 않음(다음 실행 재판정)`);
   if (summary.dyPuzzles || summary.dyRedirectCount) emit(`도우인 퍼즐 ${summary.dyPuzzles}회 · 확인불가 ${summary.dyUnverified}행 · 최근수집 건너뜀 ${summary.dySkippedFresh}행 · 리다이렉트 ${summary.dyRedirectCount || 0}(재시도 생략 ${summary.dyRetrySkipped}, 3일 반복 삭제 ${summary.dyRedirectDeleted})`);
   // 1.9.16: 리다이렉트 이력 정리 — 60일 넘게 안 본 항목 제거(state.json 비대 방지)
@@ -1280,6 +1318,25 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; summary.homeBounceStreak = 0; summary.sessionCanaryOkAt = summary.sessionReqs || 0; } // 2.0.2: 정상 수집 = 세션 정상 증거
     }
 
+    if (res.kind === 'redirected') {
+      // 2.0.8: 요청한 글이 아닌 다른 글 페이지(위험제어 구간 실측) → 수치 기입 금지. 세션 교체 후 1회 재시도.
+      summary.loginStreak = 0; summary.unknownStreak = 0;
+      summary.xhsRedirects = (summary.xhsRedirects || 0) + 1;
+      summary.xhsRedirectAt = Date.now();
+      emit(`    [다른 게시물] ${tag} — ${res.detail || '다른 게시물 페이지로 이동'} → 수치 기입 안 함, 세션 교체 후 1회 재시도`);
+      await rotateWithCap(wins, summary, emit, control, '다른 게시물로 이동');
+      const again = await C.collectPost(wins.ensureXhs(), url).catch(() => null);
+      await bumpXhsRequest(wins, summary, emit, control);
+      if (again && again.kind === 'ok') {
+        res = again; summary.sessionCanaryOkAt = summary.sessionReqs || 0;
+      } else {
+        summary.retryRows.push({ spreadsheetId, tab, r, hospName });
+        emit(`    [확인불가] ${tag} 수치 유지 — 재시도에서도 ${again ? again.kind : '실패'}(다음 실행에서 재판정)`);
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `다른 게시물(${res.pageId || '?'})로 이동 위험제어 의심`, obsKind: 'unverified' });
+        return;
+      }
+    }
+
     if (res.kind === 'token') {
       summary.loginStreak = 0; summary.unknownStreak = 0;
       summary.linkErrors++;
@@ -1436,7 +1493,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
       // ok → 아래 갱신 로직으로
     }
   }
-  if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; }
+  if (res.kind === 'ok') { summary.loginStreak = 0; summary.unknownStreak = 0; forgetDyRedirect(summary, 'xhs:' + pid); }
 
   // 여기 도달하는 도우인은 항상 ok(비-ok는 위 도우인 퍼즐/차단 분기에서 이미 반환됨).
   // 샤오홍슈 unknown → 확인불가(자동 재시도 없음, unresolved 기록 + 차단 스탬프).

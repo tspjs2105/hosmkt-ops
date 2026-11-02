@@ -1,6 +1,6 @@
 {
   "name": "hosmkt-updater",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "description": "병원 마케팅 시트 라이브 수치 자동 갱신기 (샤오홍슈)",
   "main": "main.js",
   "author": "",

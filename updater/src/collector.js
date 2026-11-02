@@ -20,7 +20,15 @@ const XHS_HOSTS = ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'
 // 2.0.5: 요청한 게시물 ID(경로 끝)와 같은 note만 읽는다. 종전에는 noteDetailMap에 그 ID가 없으면
 //   "아무 note나" 첫 항목을 읽었다 — 튕김/피드 페이지에서 남의 게시물 수치가 기입될 수 있는 구멍(도우인 1.9.5와 같은 부류).
 //   ID가 다르면 noinfo(otherNotes=맵에 있던 다른 note 수)로 돌려 상위가 튕김/삭제 판정을 하게 한다.
-const EXTRACT_SCRIPT = `(function(){try{var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var note=null,others=0;if(nd){if(nd[id]&&nd[id].note){note=nd[id].note;}else{for(var k in nd){var n=nd[k]&&nd[k].note;if(!n)continue;if(String(n.noteId||'')===id){note=n;break;}others++;}}}var info=note&&note.interactInfo,usr=note&&note.user;if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search,otherNotes:others};return {status:'ok',likeRaw:(info.likedCount==null?null:String(info.likedCount)),saveRaw:(info.collectedCount==null?null:String(info.collectedCount)),cmtRaw:(info.commentCount==null?null:String(info.commentCount)),author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+const EXTRACT_SCRIPT = `(function(){try{var want='__WANT__';if(want==='__WANT__')want='';var id=location.pathname.split('/').filter(Boolean).pop();var st=window.__INITIAL_STATE__,nd=st&&st.note&&st.note.noteDetailMap;var key=want||id;var note=null,others=0,pageNote=null;if(nd){if(nd[key]&&nd[key].note){note=nd[key].note;}else{for(var k in nd){var n=nd[k]&&nd[k].note;if(!n)continue;if(String(n.noteId||'')===key){note=n;break;}others++;}}if(!note&&want&&id&&id!==want&&nd[id]&&nd[id].note&&nd[id].note.interactInfo){pageNote=nd[id].note;}}if(pageNote)return {status:'mismatch',pageId:String(pageNote.noteId||id),host:location.hostname,path:location.pathname+location.search};var info=note&&note.interactInfo,usr=note&&note.user;if(!info)return {status:'noinfo',host:location.hostname,path:location.pathname+location.search,otherNotes:others};return {status:'ok',likeRaw:(info.likedCount==null?null:String(info.likedCount)),saveRaw:(info.collectedCount==null?null:String(info.collectedCount)),cmtRaw:(info.commentCount==null?null:String(info.commentCount)),author:usr?{userId:usr.userId,nickname:usr.nickname,xsecToken:usr.xsecToken}:null};}catch(e){return {status:'err',msg:String(e&&e.message)};}})()`;
+
+// 2.0.8: 요청한 노트ID를 스크립트에 박아 넣는다. 종전(2.0.5)은 "경로 끝 ID"와 맞추기만 해서, 샤오홍슈가
+//   요청한 글 대신 다른 글로 이동시키면(위험제어 구간 실측 10/28·10/30 닥터스 동대문: 29000·7175·9122 같은
+//   남의 수치가 6행에 기입) 경로도 맵도 그 다른 글이라 'ok'로 통과했다. 이제 페이지 노트 ≠ 요청 노트면
+//   mismatch(pageId)로 돌려 상위가 수치를 쓰지 않게 한다.
+function extractScriptFor(noteId) {
+  return EXTRACT_SCRIPT.replace('__WANT__', String(noteId || '').replace(/[^0-9a-fA-F]/g, ''));
+}
 
 // 샤오홍슈 프로필 페이지 — 小红书号(redId)/팔로워 추출.
 // userPageData / interactions가 Vue ref일 수 있어 _rawValue||value||자기자신 언랩 필수.
@@ -331,6 +339,9 @@ function classifyUrl(url) {
 // 표준 영상 URL(/video/<id> 또는 v.douyin.com 단축)은 그대로 둔다.
 function normalizeDouyinUrl(url) {
   try {
+    // 2.0.8: 공유 문구가 붙은 셀("https://v.douyin.com/xxx/ :3pm E@h.Bg foD:/ 08/10")은 첫 토큰만 주소다.
+    //   그대로 열면 끝 조각 '10'이 ID로 찍히고 피드로 풀려 남의 수치가 기입됐다(10/30 데이뷰 명동 2 기자단 183행 194000).
+    url = String(url || '').trim().split(/\s/)[0];
     const u = new URL(url);
     const modalId = u.searchParams.get('modal_id');
     if (modalId && /^\d+$/.test(modalId)) {
@@ -354,6 +365,16 @@ function douyinPostId(url) {
     if (mid && /^\d{15,20}$/.test(mid)) return mid;
   } catch (e) { /* 무시 */ }
   return null;
+}
+
+// 2.0.8: 단축 링크가 풀린 URL 판정. {id} = 게시물 페이지(/video|/note/<id>, modal_id 포함) / {foreign:true} = 피드 등 다른 페이지 /
+//   {} = 아직 단축 주소·about:blank(대기).
+function douyinResolvedId(href) {
+  const h = String(href || '');
+  if (!h || /about:blank/.test(h) || /v\.douyin\.com/i.test(h)) return {};
+  const id = douyinPostId(h);
+  if (id && /\/(?:video|note)\/\d{15,20}/.test(h)) return { id };
+  return { foreign: true };
 }
 
 // 1.9.16: 방문 전에 판정 가능한 도우인 링크 문제. null이면 정상 후보.
@@ -596,6 +617,7 @@ async function loadWithTimeout(win, url, opts) {
 }
 
 async function loadAndExtract(win, url) {
+  const want = xhsNoteId(url);
   // 창 재사용 대비: 이전 게시물 페이지를 비워 nav 실패 시
   // 이전 글 수치가 현재 행으로 오염되는 것을 차단.
   // 타임아웃 필수: 렌더러가 먹통이면 about:blank도 무한 대기 → 워커 프리즈.
@@ -607,11 +629,11 @@ async function loadAndExtract(win, url) {
   for (let i = 0; i < POLL_MAX; i++) {
     await sleep(POLL_INTERVAL_MS);
     try {
-      last = await execJs(win, EXTRACT_SCRIPT);
+      last = await execJs(win, extractScriptFor(want));
     } catch (e) {
       last = { status: 'err', msg: String(e && e.message) };
     }
-    if (last && last.status === 'ok') return last;
+    if (last && (last.status === 'ok' || last.status === 'mismatch')) return last;
     // 로그인 리다이렉트가 차단돼 기록됐으면 더 기다릴 필요 없음(페이지는 원 URL에 머묾)
     if (win && !win.isDestroyed() && win.lastBlockedNav && i >= 2) break;
   }
@@ -651,6 +673,10 @@ async function collectPost(win, url) {
       author: res.author || null,
     };
   }
+  // 2.0.8: 요청한 글이 아닌 다른 글 페이지 → 수치 신뢰 불가(도우인 'redirected'와 같은 부류). 삭제 아님.
+  if (res && res.status === 'mismatch') {
+    return { kind: 'redirected', pageId: res.pageId || '', detail: `다른 게시물 페이지(${res.pageId || '?'})로 이동` };
+  }
   // 1.9.13: 'dead' | 'exception'(code) | 'login' | 'unknown'
   return classifyXhsNoinfo(res);
 }
@@ -673,10 +699,20 @@ function toHttps(href) {
 async function collectDouyinPost(win, url) {
   await loadWithTimeout(win, 'about:blank'); // 이전 페이지 잔존 오염 차단(타임아웃 필수: 먹통 렌더러 프리즈 방지)
   const target = normalizeDouyinUrl(url);
-  const expectId = douyinPostId(target);
+  let expectId = douyinPostId(target);
   await loadWithTimeout(win, target); // self URL → /video/<modal_id> (게스트 접근용)
   for (let i = 0; i < DOUYIN_POLL_MAX; i++) {
     await sleep(DOUYIN_POLL_INTERVAL_MS);
+    // 2.0.8: 단축 링크(v.douyin.com)는 ID를 모른 채 연다 → 풀린 첫 URL이 /video|/note/<id>일 때만 그 ID를
+    //   기대값으로 삼는다. 피드(jingxuan 등)로 바로 풀리면 원 영상이 없는 것 → redirected(남의 수치 금지).
+    if (!expectId) {
+      let href0 = '';
+      try { href0 = win.webContents.getURL() || ''; } catch (e) { /* 무시 */ }
+      const r = douyinResolvedId(href0);
+      if (r.id) expectId = r.id;
+      else if (r.foreign) return { kind: 'redirected', finalUrl: href0 };
+      else continue; // 아직 단축 주소/빈 페이지 — 리다이렉트 대기
+    }
     // 1.9.5: 삭제된 게시물은 도우인이 추천 피드(/jingxuan?modal_id=<남의 영상>)로 리다이렉트하고,
     // 거기서 남의 영상 digg가 잡혀 허위 수치가 기입되던 문제(실측 확인). 현재 URL에 요청한
     // 게시물 ID가 없으면 남의 페이지 — 수치를 읽지 않고 redirected로 반환한다.
@@ -863,6 +899,7 @@ module.exports = {
   DOUYIN_PARTITION,
   BETWEEN_POSTS_MS,
   EXTRACT_SCRIPT,
+  extractScriptFor,
   DOUYIN_EXTRACT_SCRIPT,
   DOUYIN_AUTHOR_SCRIPT,
   XHS_PROFILE_SCRIPT,
@@ -1051,6 +1088,17 @@ if (require.main === module) {
     assert.strictEqual(r3.status, 'ok', '키가 달라도 noteId가 같으면 내 note'); assert.strictEqual(r3.author.userId, 'u1');
     const r4 = run('/explore', null);
     assert.strictEqual(r4.status, 'noinfo'); assert.strictEqual(r4.otherNotes, 0);
+    // 2.0.8: 요청 ID를 박아 넣으면 경로가 다른 글로 바뀌어도 그 글을 'ok'로 읽지 않는다(10/30 닥터스 동대문 7175 사고).
+    const runFor = (want, path, map) => vm.runInNewContext(extractScriptFor(want), { location: { pathname: path, search: '', hostname: 'www.xiaohongshu.com' }, window: { __INITIAL_STATE__: { note: { noteDetailMap: map } } } });
+    const r5 = runFor('aaa', '/explore/bbb', { bbb: theirs });
+    assert.strictEqual(r5.status, 'mismatch', '페이지가 다른 글이면 mismatch'); assert.strictEqual(r5.pageId, 'bbb');
+    const r6 = runFor('aaa', '/explore/bbb', { aaa: mine, bbb: theirs });
+    assert.strictEqual(r6.status, 'ok', '경로가 달라도 요청한 note가 맵에 있으면 그 값'); assert.strictEqual(r6.author.userId, 'u1');
+    const r7 = runFor('aaa', '/explore', {});
+    assert.strictEqual(r7.status, 'noinfo', '홈 튕김은 종전대로 noinfo');
+    const r8 = runFor('aaa', '/explore/aaa', { aaa: mine });
+    assert.strictEqual(r8.status, 'ok'); assert.strictEqual(r8.saveRaw, '3');
+    assert.ok(!extractScriptFor("x';alert(1);//").includes('alert'), '노트ID는 16진수만 통과');
   }
 
   // 1.9.15: 300031 토큰 오류는 삭제가 아니다
@@ -1155,6 +1203,12 @@ if (require.main === module) {
       const t1 = classifyXhsNoinfo({ status: 'noinfo', host: 'www.xiaohongshu.com', path: '/404?source=/404/sec_x?redirectPath=y&error_code=300031' });
       assert.strictEqual(t1.kind, 'token', '300031은 여전히 token');
     }
-    console.log('collector.js 셀프테스트 통과');
+    // 2.0.8 도우인: 공유 문구 섞인 셀 → 첫 토큰만, 단축 링크 풀림 판정
+  assert.strictEqual(normalizeDouyinUrl('https://v.douyin.com/hvE_8jpIPeY/ :3pm E@h.Bg foD:/ 08/10'), 'https://v.douyin.com/hvE_8jpIPeY/');
+  assert.strictEqual(douyinResolvedId('https://v.douyin.com/hvE_8jpIPeY/').id, undefined);
+  assert.deepStrictEqual(douyinResolvedId('https://www.douyin.com/video/7697190272745176394?prev=1'), { id: '7697190272745176394' });
+  assert.deepStrictEqual(douyinResolvedId('https://www.douyin.com/jingxuan?modal_id=7671955390250745723'), { foreign: true }, '피드 modal_id는 원 영상이 아니다');
+  assert.deepStrictEqual(douyinResolvedId('about:blank'), {});
+  console.log('collector.js 셀프테스트 통과');
   })();
 }
