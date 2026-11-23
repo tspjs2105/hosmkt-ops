@@ -6,203 +6,191 @@
     <title>HosMKT 수치 갱신기</title>
     <style>
       :root {
-        --bg: #f4f5f7;
+        --bg: #f3f4f6;
         --surface: #ffffff;
-        --border: #dfe3e8;
-        --text: #1c1e21;
-        --muted: #6b7280;
+        --border: #e2e5ea;
+        --border-strong: #cfd4dc;
+        --text: #1b1f24;
+        --muted: #667085;
+        --faint: #98a2b3;
         --accent: #2f6fed;
         --accent-hover: #245bd0;
-        --ok: #1a8754;
-        --warn: #b45309;
+        --accent-soft: #eaf1fe;
+        --ok: #18794e;
+        --ok-soft: #e9f6ef;
+        --warn: #a15c07;
+        --warn-soft: #fdf3e1;
+        --bad: #b42318;
+        --bad-soft: #fdecea;
         --radius: 10px;
       }
       * { box-sizing: border-box; }
       html, body { height: 100%; }
       body {
         margin: 0;
-        font-family: -apple-system, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+        font-family: "Segoe UI", "Malgun Gothic", -apple-system, "Apple SD Gothic Neo", sans-serif;
         background: var(--bg);
         color: var(--text);
-        font-size: 14px;
+        font-size: 13px;
         line-height: 1.5;
         display: flex;
         flex-direction: column;
       }
-      main {
-        width: 100%;
-        margin: 0 auto;
-        padding: 14px 16px 16px;
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        min-height: 0;
-      }
+      [hidden] { display: none !important; }
 
-      /* ── 1.9.1: 2단 레이아웃 — 왼쪽 설정(자체 스크롤), 오른쪽 진행+로그(로그가 남은 높이 전부) ── */
-      .cols { display: flex; gap: 16px; flex: 1; min-height: 0; align-items: stretch; }
-      .col-left {
-        flex: 0 0 500px; max-width: 500px; min-width: 0;
-        overflow-y: auto; min-height: 0;
-        padding-right: 2px; /* 스크롤바와 카드 사이 여백 */
-      }
-      .col-right { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
-      /* 좁은 창에서는 기존처럼 세로 배치(설정 위, 로그 아래) */
-      @media (max-width: 1023px) {
-        .cols { flex-direction: column; }
-        .col-left { flex: none; max-width: none; overflow: visible; padding-right: 0; }
-        .col-right { min-height: 320px; }
-        #log { min-height: 200px; }
-      }
-
-      /* 상단 바 */
+      /* ── 상단 바 ── */
       .topbar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        margin-bottom: 12px;
-      }
-      .topbar h1 { font-size: 18px; margin: 0; }
-
-      /* 탭 */
-      .tabbar { display: flex; gap: 6px; margin-bottom: 12px; }
-      .tabbar button {
-        border: 1px solid var(--border);
+        flex: 0 0 auto;
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 10px 16px;
         background: var(--surface);
-        border-radius: 8px 8px 0 0;
-        border-bottom: none;
-        padding: 8px 16px;
-        font-size: 13px;
-        font-weight: 500;
-        font-family: inherit;
-        cursor: pointer;
+        border-bottom: 1px solid var(--border);
       }
-      .tabbar button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-      .tab-panel { display: none; }
-      .tab-panel.active { display: block; }
+      .brand { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+      .brand h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+      .brand .ver { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 0 8px; }
+      .brand .tagline { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .run-controls { display: flex; gap: 8px; align-items: center; flex: 0 0 auto; }
+      .runhint { font-size: 12px; color: var(--warn); margin-right: 4px; }
+      .topsep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
+
+      main { flex: 1; min-height: 0; padding: 12px 16px 14px; display: flex; flex-direction: column; gap: 10px; }
 
       section {
         background: var(--surface);
         border: 1px solid var(--border);
         border-radius: var(--radius);
-        padding: 14px;
-        margin-bottom: 12px;
+        padding: 12px 14px;
       }
-      .grid { display: flex; flex-direction: column; gap: 10px; }
-      .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+      /* ── 입력 공통 ── */
+      .field { min-width: 0; }
+      .flabel { display: block; font-weight: 600; font-size: 12px; color: #344054; margin-bottom: 5px; }
+      .fhelp { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+      .fhelp.warn { color: var(--warn); }
+      .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .row.tight { flex-wrap: nowrap; }
       label { font-weight: 500; }
-      label.lbl { min-width: 96px; }
-      input[type="text"], input[type="time"] {
-        border: 1px solid var(--border);
+      input[type="text"], input[type="time"], input[type="number"], input[type="password"], input[type="search"] {
+        border: 1px solid var(--border-strong);
         border-radius: 6px;
-        padding: 7px 9px;
+        padding: 6px 9px;
         font-size: 13px;
         font-family: inherit;
         flex: 1;
-        min-width: 120px;
+        min-width: 80px;
+        background: #fff;
+        color: var(--text);
       }
-      input[type="text"]:focus, input[type="time"]:focus { outline: 2px solid var(--accent); border-color: transparent; }
+      input[type="number"] { flex: 0 0 76px; min-width: 76px; }
+      input[type="time"] { flex: 0 0 auto; min-width: auto; }
       select {
-        border: 1px solid var(--border);
+        border: 1px solid var(--border-strong);
         border-radius: 6px;
-        padding: 7px 9px;
+        padding: 6px 9px;
         font-size: 13px;
         font-family: inherit;
-        background: var(--surface);
-        min-width: 200px;
+        background: #fff;
+        color: var(--text);
+        min-width: 0;
+        flex: 1;
       }
-      select:focus { outline: 2px solid var(--accent); border-color: transparent; }
+      select.sm { flex: 0 0 auto; }
+      input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
       button {
-        border: 1px solid var(--border);
-        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        background: #fff;
+        color: var(--text);
         border-radius: 6px;
-        padding: 7px 14px;
+        padding: 6px 12px;
         font-size: 13px;
         font-family: inherit;
         cursor: pointer;
+        white-space: nowrap;
         transition: background 120ms, border-color 120ms;
       }
-      button:hover { background: #f0f2f5; }
+      button:hover { background: #f2f4f7; }
       button:disabled { opacity: 0.5; cursor: not-allowed; }
-      button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+      button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
       button.primary:hover:not(:disabled) { background: var(--accent-hover); }
-      #runBtn { padding: 10px 22px; font-size: 15px; font-weight: 600; }
-      .run-controls { display: flex; gap: 8px; align-items: center; }
-      #stopBtn { padding: 10px 18px; font-size: 14px; font-weight: 600; }
-      button.danger { color: #c0392b; border-color: #c0392b; }
-      button.danger:hover:not(:disabled) { background: #fbecea; }
+      button.danger { color: var(--bad); border-color: var(--bad); font-weight: 600; }
+      button.danger:hover:not(:disabled) { background: var(--bad-soft); }
+      button.mini { padding: 3px 9px; font-size: 12px; }
+      button.ghost { border-color: transparent; color: var(--muted); }
+      button.ghost:hover { background: #eef0f3; color: var(--text); }
+      #runBtn, #stopBtn { padding: 8px 22px; font-size: 14px; }
       .path { font-size: 12px; color: var(--muted); word-break: break-all; }
-      .email { font-size: 12px; color: var(--ok); word-break: break-all; flex-basis: 100%; }
+      .email { font-size: 12px; color: var(--ok); word-break: break-all; display: block; margin-top: 5px; }
       .email b { color: var(--text); }
       .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
-      .switch { display: flex; align-items: center; gap: 6px; font-weight: 500; }
-      .link { color: var(--accent); text-decoration: underline; cursor: pointer; }
+      .switch { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+      .link { color: var(--accent); text-decoration: underline; cursor: pointer; font-size: 12px; }
+      .tilde { color: var(--muted); font-weight: 600; }
 
-      /* 병원 선택 */
-      #hospitalList { display: flex; flex-wrap: wrap; gap: 6px 14px; flex-basis: 100%; margin-top: 4px; }
-      #hospitalList label { display: inline-flex; align-items: center; gap: 5px; font-weight: 400; }
-      #hospitalList label.disabled { color: var(--muted); }
-      #toggleAllHosp { padding: 3px 10px; font-size: 12px; }
+      /* ── 사용 순서 안내(가로 3단계) ── */
+      #guide { border-color: #b9cdf8; background: #f7faff; position: relative; padding-right: 44px; }
+      #guide .gclose { position: absolute; top: 8px; right: 8px; padding: 2px 8px; }
+      .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+      .steps li { display: flex; gap: 9px; align-items: flex-start; min-width: 0; }
+      .steps .mark {
+        flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--border-strong);
+        font-size: 11px; font-weight: 700; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; background: #fff;
+      }
+      .steps li.done .mark { background: var(--ok); border-color: var(--ok); color: #fff; }
+      .steps li.next .mark { border-color: var(--accent); color: var(--accent); }
+      .steps .stitle { font-weight: 600; }
+      .steps .sdesc { font-size: 12px; color: var(--muted); }
+      .steps li.done .stitle { color: var(--muted); font-weight: 500; }
+      .guide-notes { margin: 10px 0 0; padding: 8px 0 0; border-top: 1px dashed #c9d8f6; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 18px; list-style: none; }
+      .guide-notes li::before { content: "· "; color: var(--faint); }
 
-      /* 관리 사이트 칩 */
-      .site-chips { display: flex; flex-wrap: wrap; gap: 8px; }
-      .chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        border: 1px solid var(--border);
-        border-radius: 999px;
-        padding: 6px 12px;
+      /* ── 실행 설정 띠(가로) ── */
+      #setbar {
+        display: grid; gap: 12px 16px; align-items: start;
+        grid-template-columns: minmax(250px, 1.7fr) minmax(150px, 1fr) minmax(170px, 1.2fr) auto minmax(140px, 0.9fr) auto;
       }
-      .chip .chip-name { font-weight: 500; }
-      .chip button { padding: 2px 8px; font-size: 12px; border-radius: 999px; }
-      .chip button.del { color: var(--warn); border-color: transparent; padding: 2px 6px; }
+      @media (max-width: 1180px) { #setbar { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+      @media (max-width: 720px) { #setbar { grid-template-columns: repeat(2, minmax(0, 1fr)); } .steps { grid-template-columns: 1fr; } .brand .tagline { display: none; } }
+      .range-box { display: none; align-items: center; gap: 6px; margin-top: 6px; padding: 7px 9px; background: #f7faff; border: 1px dashed #c7d6f7; border-radius: 8px; flex-wrap: wrap; }
+      .range-box.on { display: flex; }
+      .range-box .rlbl { font-size: 12px; color: var(--accent); font-weight: 600; }
+      /* 플랫폼 선택: 누르면 켜지는 알약 버튼 */
+      .plats { display: flex; gap: 6px; }
+      .plat { position: relative; cursor: pointer; }
+      .plat input { position: absolute; opacity: 0; pointer-events: none; }
+      .plat span {
+        display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+        border: 1px solid var(--border-strong); border-radius: 6px; background: #fff; color: var(--muted); font-weight: 600; white-space: nowrap;
+      }
+      .plat span::before { content: ""; width: 14px; height: 14px; border-radius: 4px; border: 1.5px solid var(--border-strong); background: #fff; flex: 0 0 auto; }
+      .plat input:checked + span { border-color: var(--accent); background: var(--accent-soft); color: #1d3f8f; }
+      .plat input:checked + span::before {
+        border-color: var(--accent); background: var(--accent);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 7.2l2.6 2.6L11 4.4' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+      }
+      .plat input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
+      .plat input:disabled + span { opacity: 0.75; cursor: not-allowed; }
+      /* 병원 선택: 펼침 목록 */
+      .pop-wrap { position: relative; }
+      .selectlike { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: left; }
+      .selectlike::after { content: "▼"; color: var(--muted); font-size: 9px; }
+      .pop {
+        position: absolute; z-index: 20; top: 58px; right: 0; width: 360px; max-width: 80vw;
+        background: #fff; border: 1px solid var(--border-strong); border-radius: 10px; padding: 12px;
+        box-shadow: 0 8px 24px rgba(16,24,40,.14);
+      }
+      #hospitalList { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; margin-top: 10px; max-height: 300px; overflow-y: auto; }
+      #hospitalList:empty { display: none; }
+      #hospitalList label { display: flex; align-items: center; gap: 5px; font-weight: 400; min-width: 0; }
+      #hospitalList label.disabled { color: var(--faint); }
 
-      /* 로그 (상시 노출) */
-      #logSection {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        min-height: 0;
-        margin-bottom: 0;
-      }
-      .log-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-      #logSection h2 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-      #clearLogBtn { padding: 3px 10px; font-size: 12px; }
-      .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; }
-      .summary span b { font-size: 16px; }
-      #errorPanel { margin-bottom: 10px; }
-      .errbox { border: 1px solid #f0c0c0; background: #fdf3f3; border-radius: 8px; padding: 8px 12px; }
-      .errbox > summary { cursor: pointer; font-weight: 600; color: #b3261e; font-size: 13px; }
-      .errlist { margin: 8px 0 4px; padding-left: 18px; max-height: 220px; overflow: auto; font-size: 12px; color: #7a2018; }
-      .errlist li { margin: 2px 0; word-break: break-all; }
-      .errhint { font-size: 11px; color: #9a6b66; margin-top: 4px; }
-      #log {
-        background: #1e2127;
-        color: #d4d8de;
-        border-radius: 6px;
-        padding: 12px;
-        flex: 1;
-        min-height: 120px;
-        overflow-y: auto;
-        font-family: "SF Mono", Menlo, Consolas, monospace;
-        font-size: 12px;
-        white-space: pre-wrap;
-        word-break: break-all;
-      }
-    
-      /* ── 진행 상태 배너 ── */
-      #runbanner {
-        display: flex; align-items: flex-start; gap: 14px;
-        border-left: 4px solid var(--accent);
-        margin-bottom: 12px;
-      }
-      #runbanner.idle { border-left-color: var(--border); }
+      /* ── 진행 상태 ── */
+      #runbanner { display: flex; align-items: flex-start; gap: 14px; border-left: 4px solid var(--accent); flex: 0 0 auto; }
+      #runbanner.idle { border-left-color: var(--border-strong); padding-top: 9px; padding-bottom: 9px; }
       #runbanner.done { border-left-color: var(--ok); }
       #runbanner .bdot {
         width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
-        flex: 0 0 auto; margin-top: 5px;
+        flex: 0 0 auto; margin-top: 6px;
         box-shadow: 0 0 0 0 rgba(47,111,237,.5); animation: bpulse 1.4s infinite;
       }
       #runbanner.idle .bdot { background: #c2c7cf; animation: none; }
@@ -213,12 +201,14 @@
         100% { box-shadow: 0 0 0 0 rgba(47,111,237,0); }
       }
       #runbanner .bmain { flex: 1; min-width: 0; }
+      .btop { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; }
       #runbanner .bhead { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-      .bmonth { display: inline-block; background: #eaf1fe; color: var(--accent); border-radius: 6px; padding: 1px 9px; font-weight: 700; }
-      #runbanner.done .bmonth { background: #e7f4ee; color: var(--ok); }
+      .bmonth { display: inline-block; background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 1px 9px; font-weight: 700; }
+      #runbanner.done .bmonth { background: var(--ok-soft); color: var(--ok); }
       .bmodetag { font-size: 11px; font-weight: 600; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; background: #fafbfc; }
-      #runbanner .bsub { font-size: 12px; color: var(--muted); margin-top: 3px; }
-      .bsites { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+      #runbanner .bsub { font-size: 12px; color: var(--muted); }
+      .bsites { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+      .bsites:empty { display: none; }
       .bsites .blead { font-size: 12px; color: var(--muted); margin-right: 2px; }
       .bsite { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; display: inline-flex; align-items: center; gap: 5px; }
       .bsite.xhs { color: #d43c4a; background: #fdecee; }
@@ -228,9 +218,10 @@
       .bsite.xhs .bb { background: #d43c4a; }
       .bsite.dy .bb  { background: #111827; }
       .bsite.off .bb { background: #cfd4da; }
-      #runbanner .bcount { font-size: 12px; color: var(--muted); text-align: right; flex: 0 0 auto; white-space: nowrap; }
-      #runbanner .bcount b { color: var(--text); font-size: 15px; }
-      .bprog { margin-top: 10px; }
+      #runbanner .bcount { font-size: 12px; color: var(--muted); text-align: right; flex: 0 0 auto; white-space: nowrap; line-height: 1.3; }
+      #runbanner .bcount:empty { display: none; }
+      #runbanner .bcount b { color: var(--text); font-size: 18px; }
+      .bprog { margin-top: 8px; }
       .bprog-row { display: flex; align-items: center; gap: 8px; }
       .bprog-track { flex: 1; height: 8px; background: #eef0f3; border-radius: 4px; overflow: hidden; }
       .bprog-fill { height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .3s; }
@@ -239,14 +230,116 @@
       #runbanner.done .bprog-pct { color: var(--ok); }
       .bchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
       .bchip { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: #fafbfc; }
-      .bchip.done { color: var(--ok); border-color: #bfe3cf; background: #eef8f2; }
+      .bchip.done { color: var(--ok); border-color: #bfe3cf; background: var(--ok-soft); }
       .bchip.now { color: #fff; background: var(--accent); border-color: var(--accent); font-weight: 600; }
       .bchip.now::before { content: "▶ "; }
-      /* ── 작업 큐 (1.8.8) ── */
       .qstrip { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: #fafbfc; }
       .qstrip .qhead { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
       .qstrip .qhead .qtitle { font-weight: 600; color: var(--text); }
       .qstrip .bchips { margin-top: 6px; }
+
+      /* ── 실행 기록 ── */
+      #logSection { flex: 1; display: flex; flex-direction: column; min-height: 260px; padding: 12px 14px 10px; }
+      .log-head { display: flex; align-items: center; gap: 8px 12px; margin-bottom: 8px; flex-wrap: wrap; }
+      .log-head h2 { font-size: 14px; margin: 0; flex: 0 0 auto; }
+      .log-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+      #logSearch { width: 230px; flex: 0 1 230px; min-width: 140px; padding: 5px 9px; font-size: 12px; }
+      .log-tools .switch { font-size: 12px; font-weight: 400; color: var(--muted); }
+      .log-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+      .log-filters button {
+        border-radius: 999px; padding: 3px 11px; font-size: 12px; color: var(--muted);
+        display: inline-flex; align-items: center; gap: 6px; background: #fff;
+      }
+      .log-filters button b { font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+      .log-filters button .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+      .log-filters button[data-f="upd"] .dot { background: var(--ok); }
+      .log-filters button[data-f="warn"] .dot { background: #d98a0b; }
+      .log-filters button[data-f="del"] .dot, .log-filters button[data-f="err"] .dot { background: var(--bad); }
+      .log-filters button[data-f="err"] .dot { border-radius: 2px; }
+      .log-filters button.on { background: var(--text); border-color: var(--text); color: #fff; }
+      .log-filters button.on b { color: #fff; }
+      .summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+      .summary:empty { display: none; }
+      .summary span { border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; background: #fafbfc; }
+      .summary span b { font-size: 15px; color: var(--text); margin-left: 3px; }
+      #errorPanel { margin-bottom: 8px; }
+      .errbox { border: 1px solid #f0c0c0; background: #fdf3f3; border-radius: 8px; padding: 8px 12px; }
+      .errbox > summary { cursor: pointer; font-weight: 600; color: var(--bad); font-size: 13px; }
+      .errlist { margin: 8px 0 4px; padding-left: 18px; max-height: 160px; overflow: auto; font-size: 12px; color: #7a2018; }
+      .errlist li { margin: 2px 0; word-break: break-all; }
+      .errhint { font-size: 11px; color: #9a6b66; margin-top: 4px; }
+
+      .log-wrap { position: relative; flex: 1; min-height: 120px; display: flex; flex-direction: column; }
+      #log {
+        flex: 1; min-height: 0; overflow-y: auto;
+        border: 1px solid var(--border); border-radius: 8px; background: #fcfcfd;
+        font-size: 12.5px; line-height: 1.55;
+      }
+      .ln { display: flex; gap: 10px; padding: 2px 12px 2px 9px; border-left: 3px solid transparent; }
+      .ln:hover { background: #f2f5fa; }
+      .ln .t { flex: 0 0 58px; color: var(--faint); font-family: Consolas, "SF Mono", Menlo, monospace; font-size: 11.5px; padding-top: 1px; font-variant-numeric: tabular-nums; }
+      .ln .m { flex: 1; min-width: 0; word-break: break-word; white-space: pre-wrap; }
+      .ln .tag { display: inline-block; font-size: 11px; font-weight: 700; border-radius: 4px; padding: 0 6px; margin-right: 6px; line-height: 1.6; }
+      .ln .id { color: var(--faint); font-family: Consolas, "SF Mono", Menlo, monospace; font-size: 11.5px; }
+      .ln.k-upd { border-left-color: #55b587; }
+      .ln.k-upd .tag { background: var(--ok-soft); color: var(--ok); }
+      .ln.k-keep .m { color: var(--muted); }
+      .ln.k-keep .tag { background: #f0f2f5; color: var(--muted); font-weight: 600; }
+      .ln.k-warn { border-left-color: #e5a23a; background: #fffaf0; }
+      .ln.k-warn .tag { background: var(--warn-soft); color: var(--warn); }
+      .ln.k-del { border-left-color: #d9534a; background: #fff6f5; }
+      .ln.k-del .tag { background: var(--bad-soft); color: var(--bad); }
+      .ln.k-err { border-left-color: var(--bad); background: #fdeeee; }
+      .ln.k-err .m { color: #7a1b13; }
+      .ln.k-err .tag { background: var(--bad); color: #fff; }
+      .ln.k-prog .m, .ln.k-info .m { color: var(--muted); }
+      .ln.k-tab .m { color: #344054; font-weight: 600; }
+      .ln.k-head { margin-top: 6px; padding-top: 5px; padding-bottom: 5px; background: var(--accent-soft); border-left-color: var(--accent); position: sticky; top: 0; z-index: 1; }
+      .ln.k-head .m { font-weight: 700; color: #1d3f8f; }
+      .ln.k-rule { margin-top: 6px; padding-top: 4px; padding-bottom: 4px; background: #f0f2f5; border-left-color: var(--border-strong); }
+      .ln.k-rule .m { font-weight: 700; color: var(--text); }
+      #log:not(.show-prog) .ln.k-prog { display: none; }
+      #log.f-upd .ln:not(.k-upd):not(.k-head),
+      #log.f-warn .ln:not(.k-warn):not(.k-head),
+      #log.f-del .ln:not(.k-del):not(.k-head),
+      #log.f-err .ln:not(.k-err):not(.k-head) { display: none; }
+      .ln.hide-s { display: none !important; }
+      #logEmpty {
+        position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        color: var(--muted); font-size: 13px; text-align: center; pointer-events: none; gap: 4px;
+      }
+      #logEmpty b { color: var(--text); font-size: 14px; }
+      #logJump {
+        position: absolute; right: 18px; bottom: 12px; border-radius: 999px; padding: 5px 14px;
+        background: var(--text); color: #fff; border-color: var(--text); font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.18);
+      }
+      #logJump:hover { background: #000; }
+      .log-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 7px; }
+      .log-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+
+      /* ── 상세 설정 패널(오른쪽에서 열림, 위쪽 탭으로 구분) ── */
+      #drawerBackdrop { position: fixed; inset: 0; background: rgba(16,24,40,.32); opacity: 0; pointer-events: none; transition: opacity .15s; z-index: 40; }
+      #drawerBackdrop.open { opacity: 1; pointer-events: auto; }
+      #drawer {
+        position: fixed; top: 0; right: 0; bottom: 0; width: 620px; max-width: 94vw; z-index: 41;
+        background: var(--surface); border-left: 1px solid var(--border); box-shadow: -8px 0 28px rgba(16,24,40,.14);
+        transform: translateX(102%); transition: transform .18s ease; display: flex; flex-direction: column;
+      }
+      #drawer.open { transform: none; }
+      .dhead { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 8px; }
+      .dhead h2 { margin: 0; font-size: 15px; }
+      .dtabs { display: flex; gap: 4px; padding: 0 16px; border-bottom: 1px solid var(--border); }
+      .dtabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 12px; color: var(--muted); font-weight: 600; }
+      .dtabs button:hover { background: none; color: var(--text); }
+      .dtabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
+      .dbody { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; }
+      .dpanel { display: none; }
+      .dpanel.on { display: block; }
+      .dpanel .field { margin-bottom: 16px; }
+      .dpanel .fhelp { font-size: 12px; }
+      .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+      .dfoot { padding: 8px 16px 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--faint); }
+      /* 작업 큐 */
       .qlist { display: flex; flex-direction: column; gap: 6px; }
       .qrow { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: 13px; }
       .qrow .qnum { flex: 0 0 auto; font-weight: 600; color: var(--muted); }
@@ -254,239 +347,155 @@
       .qrow .qmode { flex: 0 0 auto; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
       .qrow button { padding: 2px 8px; font-size: 12px; }
       .qbtns { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
-      .qempty { font-size: 12px; color: var(--muted); padding: 4px 0; }
+      .qempty { font-size: 12px; color: var(--muted); padding: 2px 0; }
       .qrow.running { border-color: var(--accent); background: #f4f8ff; }
       .qstat { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 9px; border-radius: 999px; }
       .qstat.wait { color: var(--muted); border: 1px solid var(--border); background: #fafbfc; }
       .qstat.run { color: #fff; background: var(--accent); }
-      .qstat.done { color: var(--ok); border: 1px solid #bfe3cf; background: #eef8f2; }
-      .qstat.fail { color: #c0392b; border: 1px solid #eec4bd; background: #fdf1ef; }
-      /* 기간 지정 박스 */
-      .range-box { display: none; align-items: center; gap: 8px; margin-top: 4px; padding: 10px 12px; background: #f8faff; border: 1px dashed #c7d6f7; border-radius: 8px; }
-      .range-box.on { display: flex; }
-      .range-box .rlbl { font-size: 12px; color: var(--accent); font-weight: 600; }
-      .range-box .tilde { color: var(--muted); font-weight: 600; }
-</style>
+      .qstat.done { color: var(--ok); border: 1px solid #bfe3cf; background: var(--ok-soft); }
+      .qstat.fail { color: var(--bad); border: 1px solid #eec4bd; background: var(--bad-soft); }
+    </style>
   </head>
   <body>
-    <main>
-      <div class="topbar">
+    <header class="topbar">
+      <div class="brand">
         <h1>HosMKT 수치 갱신기</h1>
-        <div class="run-controls">
-          <button id="runBtn" class="primary" disabled>지금 실행</button>
-          <button id="stopBtn" class="danger" style="display:none">정지</button>
+        <span class="ver" id="verBadge" style="display:none"></span>
+        <span class="tagline">샤오홍슈·도우인 게시물 수치를 구글 시트에 자동으로 채웁니다</span>
+      </div>
+      <div class="run-controls">
+        <button id="helpBtn" class="ghost" title="사용 순서 안내를 열거나 닫습니다">사용법</button>
+        <button id="openSettingsBtn" title="작업 큐 · 수집 속도 · 구글 키 · 알림 · DB 연동">상세 설정</button>
+        <span class="topsep"></span>
+        <span class="runhint" id="runHint"></span>
+        <button id="runBtn" class="primary" disabled>지금 실행</button>
+        <button id="stopBtn" class="danger" style="display:none">정지</button>
+      </div>
+    </header>
+    <main>
+      <!-- 사용 순서 안내: 준비가 덜 됐으면 자동으로 보인다. '사용법' 버튼으로 다시 열 수 있다. -->
+      <section id="guide" hidden>
+        <button class="ghost gclose" id="guideClose" title="안내 닫기">✕</button>
+        <ol class="steps">
+          <li id="gStepKey">
+            <span class="mark">1</span>
+            <div>
+              <div class="stitle">구글 서비스 계정 키 연결</div>
+              <div class="sdesc">키 파일을 고르고, 표시되는 이메일을 마스터·병원 시트에 <b>편집자</b>로 공유합니다. <a class="link" id="guidePickKey">키 파일 고르기</a></div>
+            </div>
+          </li>
+          <li id="gStepTab">
+            <span class="mark">2</span>
+            <div>
+              <div class="stitle">수집할 시트·달·플랫폼 고르기</div>
+              <div class="sdesc">아래 띠에서 마스터 시트와 대상 탭을 고릅니다. 보통은 <b>자동(현재 월)</b>이면 됩니다. 수집할 플랫폼도 체크합니다.</div>
+            </div>
+          </li>
+          <li id="gStepRun">
+            <span class="mark">3</span>
+            <div>
+              <div class="stitle">오른쪽 위 ‘지금 실행’ 누르기</div>
+              <div class="sdesc">자동 실행을 켜 두면 매일 정한 시각에 알아서 돌아갑니다.</div>
+            </div>
+          </li>
+        </ol>
+        <ul class="guide-notes">
+          <li>기록의 초록은 수치 갱신, 주황은 확인 필요, 빨강은 삭제 판정·오류입니다.</li>
+          <li>실행 중에는 끄지 마세요. 멈추려면 <b>정지</b>를 누릅니다.</li>
+          <li>도우인 퍼즐 창은 직접 풀어도 되고 그냥 둬도 됩니다(10분 뒤 자동으로 넘어감).</li>
+          <li>시트의 링크와 사람이 적은 값은 건드리지 않습니다.</li>
+        </ul>
+      </section>
+
+      <!-- 실행 설정 띠: 매번 보는 것만 가로로 -->
+      <section id="setbar">
+        <div class="field">
+          <label class="flabel" for="masterSel">마스터 시트</label>
+          <div class="row tight">
+            <select id="masterSel"></select>
+            <button id="loadTabs">탭 불러오기</button>
+            <button id="masterManageBtn" title="마스터 목록 추가/삭제">관리…</button>
+          </div>
+          <div class="row" id="masterManageBox" style="display:none; margin-top:6px">
+            <input type="text" id="newMasterName" placeholder="이름 (예: 약국)" style="flex:0 0 100px" />
+            <input type="text" id="newMasterId" placeholder="시트 ID 또는 URL" />
+            <button id="addMasterBtn">추가</button>
+            <button id="delMasterBtn">선택 삭제</button>
+          </div>
+          <div class="fhelp">병원 목록이 들어 있는 구글 시트</div>
         </div>
-      </div>
-
-      <div class="cols">
-      <div class="col-left">
-      <div class="tabbar">
-        <button id="tabBtnSettings" class="active" data-tab="settings">설정</button>
-        <button id="tabBtnLogin" data-tab="login">관리 사이트</button>
-      </div>
-
-      <!-- 설정 탭 -->
-      <div class="tab-panel active" id="panel-settings">
-        <section>
-          <div class="grid">
+        <div class="field">
+          <label class="flabel" for="masterTab">대상 탭 (어느 달)</label>
+          <div class="row tight">
+            <select id="masterTab">
+              <option value="" disabled selected>탭 선택…</option>
+              <option value="auto">자동(현재 월)</option>
+              <option value="all">전체(모든 탭)</option>
+              <option value="range">기간 지정</option>
+            </select>
+          </div>
+          <div class="range-box" id="rangeBox">
+            <span class="rlbl">기간</span>
+            <select id="rStartYear" class="sm"></select>
+            <select id="rStartMonth" class="sm"></select>
+            <span class="tilde">~</span>
+            <select id="rEndYear" class="sm"></select>
+            <select id="rEndMonth" class="sm"></select>
+          </div>
+          <div class="fhelp">보통은 ‘자동(현재 월)’</div>
+        </div>
+        <div class="field">
+          <label class="flabel" for="runMode">실행 범위</label>
+          <div class="row tight">
+            <select id="runMode">
+              <option value="full">전체(모든 행 최신화)</option>
+              <option value="incompleteRecheck">미완 + 삭제 재검증</option>
+              <option value="incomplete">미완성 행만</option>
+              <option value="deletedRecheck">삭제 전수 재검(오삭제 복구)</option>
+            </select>
+          </div>
+          <div class="fhelp" id="runModeDesc"></div>
+        </div>
+        <div class="field">
+          <span class="flabel">수집 플랫폼</span>
+          <div class="plats">
+            <label class="plat"><input type="checkbox" id="platXhs" /><span>샤오홍슈</span></label>
+            <label class="plat"><input type="checkbox" id="platDouyin" /><span>도우인</span></label>
+          </div>
+          <div class="fhelp" id="platHelp">체크한 플랫폼의 링크만 수집</div>
+        </div>
+        <div class="field pop-wrap" id="hospWrap">
+          <span class="flabel">병원</span>
+          <button id="hospBtn" class="selectlike"><span id="hospBtnText">전체 병원</span></button>
+          <div class="fhelp">일부만 돌릴 때 고릅니다</div>
+          <div class="pop" id="hospPop" hidden>
             <div class="row">
-              <label class="lbl" for="scheduleTime">실행 시각</label>
-              <input type="time" id="scheduleTime" style="flex:0 0 auto; min-width:auto" />
-              <label class="switch"><input type="checkbox" id="scheduleEnabled" /> 자동 실행</label>
-              <label class="switch"><input type="checkbox" id="showBrowser" /> 브라우저 표시</label>
-            </div>
-            <div class="row">
-              <label class="lbl" for="runMode">실행 범위</label>
-              <select id="runMode" style="flex:0 0 auto; min-width:auto">
-                <option value="full">전체(모든 행 최신화)</option>
-                <option value="incompleteRecheck">미완 + 삭제 재검증</option>
-                <option value="incomplete">미완성 행만</option>
-                <option value="deletedRecheck">삭제 전수 재검(오삭제 복구)</option>
-              </select>
-            </div>
-            <div class="row">
-              <label class="lbl" for="pacingProfile">수집 속도</label>
-              <select id="pacingProfile" style="flex:0 0 auto; min-width:auto" title="느릴수록 샤오홍슈 차단(위험제어) 확률이 낮아집니다. 자주 차단되면 한 단계 느리게 두세요.">
-                <option value="fast">빠름 (0.4~1.8배 · 종전 기본)</option>
-                <option value="normal">보통 (권장)</option>
-                <option value="slow">느림 (차단 잦을 때)</option>
-                <option value="veryslow">매우 느림 (밤 전용)</option>
-              </select>
-              <label class="lbl" for="interRestMin" style="margin-left:8px" title="월 작업/큐 작업 사이에 쉬는 시간(분). 요청량을 시간으로 분산해 차단(위험제어) 문턱을 낮춥니다. 0 = 휴식 없음.">작업 간 휴식(분)</label>
-              <input id="interRestMin" type="number" min="0" max="120" step="1" style="flex:0 0 64px; min-width:64px" title="월 작업/큐 작업 사이에 쉬는 시간(분). 0 = 휴식 없음." />
-              <label class="lbl" for="sessionCapPerHour" style="margin-left:8px" title="샤오홍슈 게스트 세션(빈 쿠키) 생성 상한 — 시간당 횟수. 25건마다 세션을 갈아타는데, 짧은 시간에 너무 많이 만들면 상위 위험제어(300011)에 걸립니다. 상한에 닿으면 대기 후 교체.">세션 상한(시간당)</label>
-              <input id="sessionCapPerHour" type="number" min="1" max="30" step="1" style="flex:0 0 64px; min-width:64px" title="시간당 새 세션 생성 상한(기본 6)." />
-            </div>
-            <div class="row">
-              <label class="lbl" for="douyinRefreshDays" title="도우인 재방문 간격(일). 전체 실행에서 이 기간 안에 성공 수집한 오래된 게시물은 건너뜁니다(이전 수집상태 유지). 요청량이 줄어 봇 퍼즐이 덜 뜹니다. 0 = 매번 전량 방문.">도우인 재방문(일)</label>
-              <input id="douyinRefreshDays" type="number" min="0" max="60" step="1" style="flex:0 0 64px; min-width:64px" title="도우인 성공 수집 후 재방문까지 간격(기본 7). 0 = 매번 전량." />
-              <label class="lbl" for="douyinRecentDays" style="margin-left:8px" title="게시일이 이 일수 안이면 '최근 게시물'로 보고 재방문 간격과 무관하게 매번 수집합니다(수치가 아직 움직이는 기간).">최근 게시물(일)</label>
-              <input id="douyinRecentDays" type="number" min="0" max="90" step="1" style="flex:0 0 64px; min-width:64px" title="게시 후 이 일수 안은 매번 수집(기본 14)." />
-            </div>
-            <div class="row">
-              <label class="lbl" for="masterSel">마스터 시트</label>
-              <select id="masterSel" style="min-width:180px"></select>
-              <button id="loadTabs">탭 불러오기</button>
-              <button id="masterManageBtn" title="마스터 목록 추가/삭제">관리…</button>
-            </div>
-            <div class="row" id="masterManageBox" style="display:none">
-              <label class="lbl"></label>
-              <input type="text" id="newMasterName" placeholder="이름 (예: 약국)" style="max-width:130px" />
-              <input type="text" id="newMasterId" placeholder="시트 ID 또는 전체 URL 붙여넣기" />
-              <button id="addMasterBtn">추가</button>
-              <button id="delMasterBtn">선택 삭제</button>
-            </div>
-            <div class="row">
-              <label class="lbl" for="masterTab">대상 탭</label>
-              <select id="masterTab">
-                <option value="" disabled selected>탭 선택…</option>
-                <option value="auto">자동(현재 월)</option>
-                <option value="all">전체(모든 탭)</option>
-                <option value="range">기간 지정</option>
-              </select>
-            </div>
-            <div class="range-box" id="rangeBox">
-              <span class="rlbl">기간</span>
-              <select id="rStartYear" class="sm" style="min-width:auto"></select>
-              <select id="rStartMonth" class="sm" style="min-width:auto"></select>
-              <span class="tilde">~</span>
-              <select id="rEndYear" class="sm" style="min-width:auto"></select>
-              <select id="rEndMonth" class="sm" style="min-width:auto"></select>
-            </div>
-            <div class="row">
-              <label class="lbl">병원 선택</label>
               <button id="loadHospitals">병원 불러오기</button>
-              <button id="toggleAllHosp" style="display:none">전체 해제</button>
-              <div id="hospitalList"></div>
+              <button id="toggleAllHosp" class="mini" style="display:none">전체 해제</button>
             </div>
-            <div class="row">
-              <label class="lbl">작업 큐</label>
-              <div style="flex:1; min-width:0">
-                <div class="qlist" id="queueList"></div>
-                <div class="qbtns">
-                  <button id="qAddBtn">＋ 현재 설정을 큐에 추가</button>
-                  <button id="qRunBtn" class="primary" style="display:none">큐 실행</button>
-                </div>
-                <div class="hint" style="margin-top:6px">위에서부터 한 작업씩 순차 실행합니다(동시 실행 없음 — 차단 위험 증가 없음). 마스터·대상 탭·실행 범위를 맞춘 뒤 추가하세요. 병원 선택은 큐에 저장되지 않으며 모든 병원이 대상입니다.</div>
-              </div>
-            </div>
-            <div class="row">
-              <label class="lbl">서비스 계정 키</label>
-              <button id="pickKey">파일 선택…</button>
-              <span class="path" id="keyPath">선택된 파일 없음</span>
-              <a class="link" id="keyHelpLink">키 발급 안내</a>
-              <span class="email" id="clientEmail"></span>
-            </div>
-            <div class="row">
-              <label class="lbl" for="updateRepo">업데이트</label>
-              <input type="text" id="updateRepo" placeholder="GitHub 저장소 (예: baku105/hosmkt-releases)" style="max-width:280px" />
-              <button id="checkUpdateBtn">지금 확인</button>
-              <span class="path" id="curVerLabel"></span>
-            </div>
-            <div class="row">
-              <label class="lbl" for="statusSheetId">상태 공유</label>
-              <input type="text" id="statusSheetId" placeholder="상태 시트 ID 또는 URL (비우면 공유 안 함)" style="max-width:340px" />
-              <span class="path">실행 진행률을 이 시트에 30초마다 기록 → 웹 대시보드에서 표시</span>
-            </div>
-            <div class="row">
-              <label class="lbl" for="slackWebhookUrl">슬랙 알림</label>
-              <input type="text" id="slackWebhookUrl" placeholder="Slack Incoming Webhook URL (비우면 알림 안 함)" style="max-width:340px" />
-            </div>
-            <div class="row">
-              <label class="lbl"></label>
-              <span class="path">진행 알림</span>
-              <select id="slackHourStart" class="sm" style="min-width:auto; flex:0 0 auto"></select>
-              <span class="tilde">~</span>
-              <select id="slackHourEnd" class="sm" style="min-width:auto; flex:0 0 auto"></select>
-              <span class="path">시(KST) ·</span>
-              <select id="slackStepPct" style="min-width:auto; flex:0 0 auto">
-                <option value="5">5%</option>
-                <option value="10">10%</option>
-                <option value="20">20%</option>
-                <option value="25">25%</option>
-              </select>
-              <span class="path">단위 · 시작/완료/실패는 시간대와 무관하게 항상 알림</span>
-            </div>
-            <div class="row">
-              <label class="lbl" for="dashboardUrl">대시보드</label>
-              <input type="text" id="dashboardUrl" placeholder="웹 대시보드 주소 (비우면 링크 생략)" style="max-width:340px" />
-              <span class="path">슬랙 알림 끝에 &quot;상세 보기&quot; 링크로 붙습니다</span>
-            </div>
+            <div id="hospitalList"></div>
+            <div class="fhelp" style="margin-top:8px">불러오지 않으면 모든 병원을 수집합니다. 일부만 돌리려면 불러온 뒤 체크를 조정하세요. 비고가 적힌 병원은 수집하지 않습니다.</div>
           </div>
-          <div class="hint">마스터·병원 시트 모두에 위 이메일을 편집자로 공유하세요. 변경 즉시 저장됩니다.</div>
-        </section>
+        </div>
+        <div class="field">
+          <span class="flabel">자동 실행</span>
+          <div class="row tight" style="height:32px">
+            <label class="switch"><input type="checkbox" id="scheduleEnabled" /> 매일</label>
+            <input type="time" id="scheduleTime" />
+          </div>
+          <div class="fhelp">프로그램이 켜져 있을 때 실행</div>
+        </div>
+      </section>
 
-        <!-- 2.0.0: DB 연동 (테스트 단계) -->
-        <section>
-          <div class="row" style="margin-bottom:8px">
-            <strong>DB 연동 <span class="path">(테스트 단계)</span></strong>
-          </div>
-          <div class="hint" style="margin-top:0; margin-bottom:12px">
-            수집 결과를 시트와 <b>별도로</b> 서버에 보냅니다. 시트 기록 방식은 바뀌지 않고,
-            전송이 실패해도 수집 결과는 로컬 outbox에 남아 사라지지 않습니다.
-            서버 담당자에게 수신 주소와 전용 토큰을 받은 뒤에만 켜세요.
-          </div>
-          <div class="row">
-            <label class="lbl" for="dbSyncEnabled">전송</label>
-            <label class="switch"><input type="checkbox" id="dbSyncEnabled" /> 서버로 함께 보내기</label>
-            <label class="switch"><input type="checkbox" id="ingestDryRun" /> 모의 전송(실제로 안 보냄)</label>
-          </div>
-          <div class="row">
-            <label class="lbl" for="ingestBaseUrl">수신 주소</label>
-            <input type="text" id="ingestBaseUrl" placeholder="https://... (서버 담당자가 알려준 기본 주소)" style="max-width:340px" />
-            <button id="ingestJobsBtn">작업 목록 갱신</button>
-          </div>
-          <div class="row">
-            <label class="lbl" for="ingestToken">토큰</label>
-            <input type="password" id="ingestToken" placeholder="설치별 전용 토큰 (저장 후 화면에 다시 표시되지 않음)" style="max-width:280px" />
-            <button id="ingestTokenSaveBtn">저장</button>
-            <button id="ingestTokenClearBtn">삭제</button>
-          </div>
-          <div class="row">
-            <label class="lbl"></label>
-            <span class="path" id="ingestTokenState">토큰 없음</span>
-          </div>
-          <div class="row">
-            <label class="lbl">상태</label>
-            <span class="path" id="ingestCounts">미전송 0 · 보류 0 · 전송완료 0</span>
-            <button id="ingestFlushBtn">지금 전송</button>
-            <button id="ingestHoldBtn">보류 재시도</button>
-            <button id="ingestFolderBtn">보관함 열기</button>
-          </div>
-          <div class="row" id="ingestHaltRow" style="display:none">
-            <label class="lbl"></label>
-            <span class="path" id="ingestHalt" style="color:#c0392b"></span>
-          </div>
-          <div class="hint">토큰은 OS 보안 저장소에만 저장되며 화면·로그·파일 어디에도 원문이 남지 않습니다.</div>
-        </section>
-      </div>
-
-      <!-- 관리 사이트 탭 -->
-      <div class="tab-panel" id="panel-login">
-        <section>
-          <div class="hint" style="margin-top:0; margin-bottom:12px">로그인 불필요 — 게스트로 공개 수치를 수집합니다. 목록에 없는 사이트의 링크는 수집하지 않고 넘어갑니다.</div>
-          <div class="site-chips" id="loginSites"></div>
-          <div class="row" style="margin-top:12px">
-            <button id="addXhsBtn">＋ 샤오홍슈</button>
-            <button id="addDouyinBtn">＋ 도우인</button>
-          </div>
-          <div class="row" style="margin-top:8px">
-            <input type="text" id="newSiteName" placeholder="이름" style="flex:0 0 120px; min-width:100px" />
-            <input type="text" id="newSiteUrl" placeholder="URL (https://...)" />
-            <button id="addSiteBtn">추가</button>
-          </div>
-        </section>
-      </div>
-      </div><!-- /.col-left -->
-
-      <div class="col-right">
-      <!-- 진행 상태 배너 -->
+      <!-- 진행 상태 -->
       <section id="runbanner" class="idle">
         <span class="bdot"></span>
         <div class="bmain">
-          <div class="bhead" id="bnHead">대기 중</div>
-          <div class="bsub" id="bnSub"></div>
-          <div class="bsites" id="bnSites"></div>
+          <div class="btop">
+            <div class="bhead" id="bnHead">대기 중</div>
+            <div class="bsub" id="bnSub"></div>
+            <div class="bsites" id="bnSites"></div>
+          </div>
           <div class="bprog" id="bnProg" style="display:none">
             <div class="bprog-row">
               <div class="bprog-track"><div class="bprog-fill" id="bnFill"></div></div>
@@ -507,45 +516,501 @@
         <div class="bcount" id="bnCount"></div>
       </section>
 
-      <!-- 로그 (탭 무관 상시) -->
+      <!-- 실행 기록 -->
       <section id="logSection">
         <div class="log-head">
-          <h2>로그</h2>
-          <button id="clearLogBtn">로그 지우기</button>
+          <h2>실행 기록</h2>
+          <div class="log-filters" id="logFilters">
+            <button data-f="all" class="on">전체 <b id="cAll">0</b></button>
+            <button data-f="upd"><span class="dot"></span>수치 갱신 <b id="cUpd">0</b></button>
+            <button data-f="warn"><span class="dot"></span>확인 필요 <b id="cWarn">0</b></button>
+            <button data-f="del"><span class="dot"></span>삭제 판정 <b id="cDel">0</b></button>
+            <button data-f="err"><span class="dot"></span>오류 <b id="cErr">0</b></button>
+          </div>
+          <div class="log-tools">
+            <input type="search" id="logSearch" placeholder="병원 이름·게시물 ID로 찾기" />
+            <label class="switch" title="‘행 진행 5/31’ 같은 진행 표시 줄과 대기 알림 줄을 함께 보여 줍니다."><input type="checkbox" id="logShowProg" /> 진행 줄도 보기</label>
+            <button id="logCopyBtn" class="mini" title="지금 보이는 기록을 복사합니다">복사</button>
+            <button id="logFolderBtn" class="mini" title="실행별 기록 파일이 저장된 폴더를 엽니다">기록 폴더</button>
+            <button id="clearLogBtn" class="mini" title="화면의 기록을 파일로 백업한 뒤 비웁니다">지우기</button>
+          </div>
         </div>
         <div class="summary" id="summary"></div>
         <div id="errorPanel" style="display:none"></div>
-        <div id="log"></div>
+        <div class="log-wrap">
+          <div id="log" class="f-all" tabindex="0"></div>
+          <div id="logEmpty"><b>아직 기록이 없습니다</b><span>‘지금 실행’을 누르면 여기에 진행 상황이 한 줄씩 쌓입니다.</span></div>
+          <button id="logJump" style="display:none">↓ 새 기록 <b id="logJumpN"></b></button>
+        </div>
+        <div class="log-legend">
+          <span><i style="background:#55b587"></i>수치 갱신</span>
+          <span><i style="background:#e5a23a"></i>확인 필요(수치는 그대로 둠)</span>
+          <span><i style="background:#d9534a"></i>삭제 판정</span>
+          <span><i style="background:#b42318"></i>오류</span>
+          <span>회색 글씨는 변화 없음</span>
+        </div>
       </section>
-      </div><!-- /.col-right -->
-      </div><!-- /.cols -->
     </main>
 
+    <!-- 상세 설정 패널: 가끔 바꾸는 것들 -->
+    <div id="drawerBackdrop"></div>
+    <aside id="drawer" aria-label="상세 설정">
+      <div class="dhead">
+        <h2>상세 설정</h2>
+        <button id="closeSettingsBtn" class="ghost" title="닫기 (Esc)">✕ 닫기</button>
+      </div>
+      <div class="dtabs" id="drawerTabs">
+        <button data-p="conn" class="on">연결·알림</button>
+        <button data-p="speed">수집 속도</button>
+        <button data-p="queue">작업 큐</button>
+        <button data-p="db">DB 연동</button>
+      </div>
+      <div class="dbody">
+        <!-- 연결·알림 -->
+        <div class="dpanel on" data-p="conn">
+          <div class="field">
+            <span class="flabel">구글 서비스 계정 키</span>
+            <div class="row">
+              <button id="pickKey">파일 선택…</button>
+              <span class="path" id="keyPath">선택된 파일 없음</span>
+              <a class="link" id="keyHelpLink">키 발급 안내</a>
+            </div>
+            <span class="email" id="clientEmail"></span>
+            <div class="fhelp">마스터·병원 시트 모두에 위 이메일을 <b>편집자</b>로 공유해야 읽고 쓸 수 있습니다.</div>
+          </div>
+          <div class="field">
+            <label class="flabel" for="slackWebhookUrl">슬랙 알림</label>
+            <input type="text" id="slackWebhookUrl" placeholder="Slack Incoming Webhook URL (비우면 알림 안 함)" style="width:100%" />
+            <div class="row" style="margin-top:8px">
+              <span class="path">진행 알림</span>
+              <select id="slackHourStart" class="sm"></select>
+              <span class="tilde">~</span>
+              <select id="slackHourEnd" class="sm"></select>
+              <span class="path">시 ·</span>
+              <select id="slackStepPct" class="sm">
+                <option value="5">5%</option>
+                <option value="10">10%</option>
+                <option value="20">20%</option>
+                <option value="25">25%</option>
+              </select>
+              <span class="path">단위</span>
+            </div>
+            <div class="fhelp">시작·완료·실패 알림은 시간대와 상관없이 항상 보냅니다.</div>
+          </div>
+          <div class="pair">
+            <div class="field">
+              <label class="flabel" for="dashboardUrl">대시보드 주소</label>
+              <input type="text" id="dashboardUrl" placeholder="비우면 링크 생략" style="width:100%" />
+              <div class="fhelp">슬랙 알림 끝에 “상세 보기” 링크로 붙습니다.</div>
+            </div>
+            <div class="field">
+              <label class="flabel" for="statusSheetId">상태 공유 시트</label>
+              <input type="text" id="statusSheetId" placeholder="시트 ID 또는 URL (비우면 공유 안 함)" style="width:100%" />
+              <div class="fhelp">진행률을 30초마다 기록해 웹 대시보드에 보여 줍니다.</div>
+            </div>
+          </div>
+          <div class="field">
+            <label class="flabel" for="updateRepo">프로그램 업데이트</label>
+            <div class="row">
+              <input type="text" id="updateRepo" placeholder="GitHub 저장소 (예: owner/repo)" />
+              <button id="checkUpdateBtn">지금 확인</button>
+            </div>
+            <div class="fhelp"><span id="curVerLabel"></span></div>
+          </div>
+        </div>
+
+        <!-- 수집 속도 -->
+        <div class="dpanel" data-p="speed">
+          <div class="field">
+            <label class="flabel" for="pacingProfile">수집 속도</label>
+            <div class="row">
+              <select id="pacingProfile">
+                <option value="fast">빠름 (0.4~1.8배 · 종전 기본)</option>
+                <option value="normal">보통 (권장)</option>
+                <option value="slow">느림 (차단 잦을 때)</option>
+                <option value="veryslow">매우 느림 (밤 전용)</option>
+              </select>
+            </div>
+            <div class="fhelp">느릴수록 샤오홍슈 차단(위험제어) 확률이 낮아집니다. 자주 차단되면 한 단계 느리게 두세요.</div>
+          </div>
+          <div class="pair">
+            <div class="field">
+              <label class="flabel" for="interRestMin">작업 간 휴식(분)</label>
+              <input id="interRestMin" type="number" min="0" max="120" step="1" />
+              <div class="fhelp">월 작업·큐 작업 사이에 쉬는 시간. 0이면 쉬지 않습니다.</div>
+            </div>
+            <div class="field">
+              <label class="flabel" for="sessionCapPerHour">세션 상한(시간당)</label>
+              <input id="sessionCapPerHour" type="number" min="1" max="30" step="1" />
+              <div class="fhelp">샤오홍슈 새 세션을 한 시간에 몇 번까지 만들지. 상한에 닿으면 기다렸다 교체합니다(기본 6).</div>
+            </div>
+          </div>
+          <div class="pair">
+            <div class="field">
+              <label class="flabel" for="douyinRefreshDays">도우인 재방문 간격(일)</label>
+              <input id="douyinRefreshDays" type="number" min="0" max="60" step="1" />
+              <div class="fhelp">이 기간 안에 수집에 성공한 오래된 게시물은 건너뜁니다(기본 7). 0이면 매번 전부 방문.</div>
+            </div>
+            <div class="field">
+              <label class="flabel" for="douyinRecentDays">최근 게시물 기준(일)</label>
+              <input id="douyinRecentDays" type="number" min="0" max="90" step="1" />
+              <div class="fhelp">게시한 지 이 일수 안이면 간격과 상관없이 매번 수집합니다(기본 14).</div>
+            </div>
+          </div>
+          <div class="field">
+            <label class="switch"><input type="checkbox" id="showBrowser" /> 수집 중인 브라우저 창 보이기</label>
+            <div class="fhelp">수집에 쓰는 창을 화면에 띄웁니다. 평소에는 꺼 두어도 됩니다.</div>
+          </div>
+        </div>
+
+        <!-- 작업 큐 -->
+        <div class="dpanel" data-p="queue">
+          <div class="qlist" id="queueList"></div>
+          <div class="qbtns">
+            <button id="qAddBtn">＋ 현재 설정을 큐에 추가</button>
+            <button id="qRunBtn" class="primary" style="display:none">큐 실행</button>
+          </div>
+          <div class="hint">위에서부터 한 작업씩 순차 실행합니다(동시 실행 없음 — 차단 위험 증가 없음). 첫 화면에서 마스터·대상 탭·실행 범위를 맞춘 뒤 추가하세요. 병원 선택은 큐에 저장되지 않으며 모든 병원이 대상입니다.</div>
+        </div>
+
+        <!-- 2.0.0: DB 연동 (테스트 단계) -->
+        <div class="dpanel" data-p="db">
+          <div class="hint" style="margin-top:0; margin-bottom:14px">
+            <b>테스트 단계 · 담당자만 사용.</b> 수집 결과를 시트와 <b>별도로</b> 서버에 보냅니다. 시트 기록 방식은 바뀌지 않고,
+            전송이 실패해도 수집 결과는 로컬 보관함(outbox)에 남아 사라지지 않습니다.
+            서버 담당자에게 수신 주소와 전용 토큰을 받은 뒤에만 켜세요.
+            <b>수신 주소를 비워 두면</b> 서버로는 보내지 않고 이 PC 보관함에만 기록합니다(분석용). 전송까지 끄면 보관함 기록도 멈춥니다.
+          </div>
+          <div class="field">
+            <span class="flabel">전송</span>
+            <div class="row">
+              <label class="switch"><input type="checkbox" id="dbSyncEnabled" /> 서버로 함께 보내기</label>
+              <label class="switch"><input type="checkbox" id="ingestDryRun" /> 모의 전송(실제로 안 보냄)</label>
+            </div>
+          </div>
+          <div class="field">
+            <label class="flabel" for="ingestBaseUrl">수신 주소</label>
+            <div class="row">
+              <input type="text" id="ingestBaseUrl" placeholder="https://... (서버 담당자가 알려준 기본 주소)" />
+              <button id="ingestJobsBtn">작업 목록 갱신</button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="flabel" for="ingestToken">토큰</label>
+            <div class="row">
+              <input type="password" id="ingestToken" placeholder="설치별 전용 토큰 (저장 후 다시 표시되지 않음)" />
+              <button id="ingestTokenSaveBtn">저장</button>
+              <button id="ingestTokenClearBtn">삭제</button>
+            </div>
+            <div class="fhelp"><span id="ingestTokenState">토큰 없음</span> · 토큰은 OS 보안 저장소에만 저장되며 화면·기록·파일 어디에도 원문이 남지 않습니다.</div>
+          </div>
+          <div class="field">
+            <span class="flabel">상태</span>
+            <div class="path" id="ingestCounts" style="margin-bottom:8px">미전송 0 · 보류 0 · 전송완료 0</div>
+            <div class="row">
+              <button id="ingestFlushBtn">지금 전송</button>
+              <button id="ingestHoldBtn">보류 재시도</button>
+              <button id="ingestFolderBtn">보관함 열기</button>
+            </div>
+            <div class="row" id="ingestHaltRow" style="display:none; margin-top:8px">
+              <span class="path" id="ingestHalt" style="color:#b42318"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="dfoot">설정은 바꾸는 즉시 저장됩니다.</div>
+    </aside>
     <script>
       const $ = (id) => document.getElementById(id);
       const logEl = $('log');
 
-      function appendLog(line) {
-        logEl.textContent += line + '\n';
-        logEl.scrollTop = logEl.scrollHeight;
+      // ── 실행 기록(2.0.9): 줄마다 시각·종류를 나눠 색으로 구분하고, 종류별 필터·검색을 건다. ──
+      // 원문 줄은 logLines에 그대로 보관한다(지우기 백업·복사용). 화면에는 최근 LOG_MAX_DOM줄만 둔다.
+      const LOG_MAX_LINES = 20000;
+      const LOG_MAX_DOM = 5000;
+      const logLines = [];
+      const logCount = { all: 0, upd: 0, warn: 0, del: 0, err: 0 };
+      let logFilter = 'all';
+      let logQuery = '';
+      let logFollow = true;   // 맨 아래를 보고 있을 때만 새 줄을 따라간다(위로 올려 읽는 중에는 끌려 내려가지 않는다)
+      let logUnseen = 0;
+
+      // "[오후 1:38:06] 본문" / "[13:38:06] 본문" → { time: '13:38:06', msg: '본문' }
+      function splitLogLine(line) {
+        const m = /^\[([^\]]*\d{1,2}:\d{2}[^\]]*)\]\s?([\s\S]*)$/.exec(String(line));
+        if (!m) return { time: '', msg: String(line) };
+        let t = m[1].trim();
+        const k = /^(오전|오후)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(t);
+        if (k) {
+          let h = parseInt(k[2], 10) % 12;
+          if (k[1] === '오후') h += 12;
+          t = String(h).padStart(2, '0') + ':' + k[3] + (k[4] ? ':' + k[4] : '');
+        }
+        return { time: t, msg: m[2] };
       }
+      // 줄 종류: upd 수치 갱신 / keep 변화 없음 / warn 확인 필요 / del 삭제 판정 / err 오류 /
+      //          head 병원·월 구분 / rule 실행 시작·완료 / tab 탭 시작 / prog 진행 표시 / info 그 외
+      function logKind(msg) {
+        const s = String(msg).trim();
+        if (/^▶ 행 진행/.test(s) || /^…/.test(s)) return 'prog';
+        if (/^(===|──)/.test(s)) return 'rule';
+        if (/^▶ (병원 진행|진행 월|큐 작업)/.test(s)) return 'head';
+        if (/^\[(삭제판정|삭제확인)\]/.test(s)) return 'del';
+        if (/^\[갱신\]/.test(s)) return 'upd';
+        if (/^\[유지\]/.test(s)) return 'keep';
+        if (/^⛔/.test(s) || /^\[[^\]]*(오류|실패|로그인필요)[^\]]*\]/.test(s)) return 'err';
+        if (/^[⚠⏸⏭↻↪]/.test(s)
+          || /^\[(확인불가|의심삭제|스킵|이어하기 스킵|선택 제외|마스터 탭 스킵)\]/.test(s)
+          || /^(\[DB연동\]|DB 연동)[\s\S]*실패/.test(s)) return 'warn';
+        if (/^·/.test(s)) return 'tab';
+        return 'info';
+      }
+      function logRowVisible(kind) {
+        if (kind === 'head') return true;
+        if (logFilter === 'all') return kind !== 'prog' || $('logShowProg').checked;
+        return kind === logFilter;
+      }
+      function buildLogRow(line) {
+        const parts = splitLogLine(line);
+        const kind = logKind(parts.msg);
+        const row = document.createElement('div');
+        row.className = 'ln k-' + kind;
+        const t = document.createElement('span'); t.className = 't'; t.textContent = parts.time;
+        const body = document.createElement('span'); body.className = 'm';
+        let s = String(parts.msg).trim();
+        // 맨 앞 [갱신]·[확인불가] 같은 표시는 색 딱지로 뺀다.
+        const tg = /^\[([^\]]{1,14})\]\s*/.exec(s);
+        if (tg && (kind === 'upd' || kind === 'keep' || kind === 'warn' || kind === 'del' || kind === 'err')) {
+          const tag = document.createElement('span'); tag.className = 'tag'; tag.textContent = tg[1];
+          body.appendChild(tag);
+          s = s.slice(tg[0].length);
+        }
+        // 게시물 ID(괄호 안의 긴 숫자·16진수)는 흐리게 — 본문이 먼저 읽히도록.
+        const idm = /\(([0-9a-f]{15,24})\)/.exec(s);
+        if (idm) {
+          body.appendChild(document.createTextNode(s.slice(0, idm.index)));
+          const id = document.createElement('span'); id.className = 'id'; id.textContent = idm[0];
+          body.appendChild(id);
+          body.appendChild(document.createTextNode(s.slice(idm.index + idm[0].length)));
+        } else {
+          body.appendChild(document.createTextNode(s));
+        }
+        row.appendChild(t); row.appendChild(body);
+        if (logQuery && String(line).toLowerCase().indexOf(logQuery) === -1) row.classList.add('hide-s');
+        // 삭제는 사유 줄([삭제판정])과 기입 줄([삭제확인] → 삭제날짜)이 짝으로 나온다. 건수는 실제로 삭제날짜를 적은 줄만 센다.
+        const counts = kind !== 'del' || /^\[삭제확인\][\s\S]*삭제날짜/.test(String(parts.msg).trim());
+        return { row, kind, counts };
+      }
+      function renderLogCounts() {
+        $('cAll').textContent = logCount.all;
+        $('cUpd').textContent = logCount.upd;
+        $('cWarn').textContent = logCount.warn;
+        $('cDel').textContent = logCount.del;
+        $('cErr').textContent = logCount.err;
+        $('logEmpty').style.display = logLines.length ? 'none' : '';
+      }
+      function logToBottom() {
+        logEl.scrollTop = logEl.scrollHeight;
+        logFollow = true; logUnseen = 0;
+        $('logJump').style.display = 'none';
+      }
+      function appendLog(line) {
+        logLines.push(String(line));
+        if (logLines.length > LOG_MAX_LINES) logLines.splice(0, logLines.length - LOG_MAX_LINES);
+        const built = buildLogRow(line);
+        logCount.all++;
+        if (logCount[built.kind] !== undefined && built.kind !== 'all' && built.counts) logCount[built.kind]++;
+        logEl.appendChild(built.row);
+        while (logEl.childElementCount > LOG_MAX_DOM) logEl.removeChild(logEl.firstElementChild);
+        renderLogCounts();
+        if (logFollow) {
+          logEl.scrollTop = logEl.scrollHeight;
+        } else if (logRowVisible(built.kind) && !built.row.classList.contains('hide-s')) {
+          logUnseen++;
+          $('logJumpN').textContent = logUnseen + '줄';
+          $('logJump').style.display = '';
+        }
+      }
+      function logText() { return logLines.join('\n'); }
+      function clearLogView() {
+        logLines.length = 0;
+        logEl.innerHTML = '';
+        logCount.all = logCount.upd = logCount.warn = logCount.del = logCount.err = 0;
+        renderLogCounts();
+        logToBottom();
+      }
+      // 이전 세션 기록을 맨 위에 끼워 넣는다(현재 세션 줄은 그 아래로 이어진다).
+      function prependLogHistory(lines) {
+        const current = logLines.slice();
+        clearLogView();
+        appendLog('── 이전 기록 ──');
+        for (const l of lines) appendLog(l);
+        appendLog('── 여기부터 이번에 켠 뒤의 기록 ──');
+        for (const l of current) appendLog(l);
+        logToBottom();
+      }
+      logEl.addEventListener('scroll', () => {
+        const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+        logFollow = atBottom;
+        if (atBottom) { logUnseen = 0; $('logJump').style.display = 'none'; }
+      });
+      $('logJump').addEventListener('click', logToBottom);
+      document.querySelectorAll('#logFilters button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          logFilter = btn.dataset.f;
+          document.querySelectorAll('#logFilters button').forEach((b) => b.classList.toggle('on', b === btn));
+          logEl.className = 'f-' + logFilter + ($('logShowProg').checked ? ' show-prog' : '');
+          logToBottom();
+        });
+      });
+      $('logShowProg').addEventListener('change', (e) => {
+        logEl.classList.toggle('show-prog', !!e.target.checked);
+        if (logFollow) logToBottom();
+      });
+      let logSearchTimer = null;
+      $('logSearch').addEventListener('input', (e) => {
+        clearTimeout(logSearchTimer);
+        logSearchTimer = setTimeout(() => {
+          logQuery = String(e.target.value || '').trim().toLowerCase();
+          for (const row of logEl.children) {
+            const hit = !logQuery || row.textContent.toLowerCase().indexOf(logQuery) !== -1;
+            row.classList.toggle('hide-s', !hit);
+          }
+          logToBottom();
+        }, 150);
+      });
+      $('logCopyBtn').addEventListener('click', async () => {
+        const rows = [...logEl.children].filter((r) => r.offsetParent !== null);
+        const text = rows.map((r) => r.children[0].textContent + '  ' + r.children[1].textContent).join('\n');
+        const btn = $('logCopyBtn');
+        try { await navigator.clipboard.writeText(text); btn.textContent = rows.length + '줄 복사됨'; }
+        catch (e) { btn.textContent = '복사 실패'; }
+        setTimeout(() => { btn.textContent = '복사'; }, 1500);
+      });
+      $('logFolderBtn').addEventListener('click', () => {
+        if (window.api.openLogFolder) window.api.openLogFolder();
+      });
+      renderLogCounts();
+
+      // ── 화면 틀(2.0.9): 사용 순서 안내 · 상세 설정 패널 · 플랫폼 선택 · 병원 펼침 목록 ──
+      const RUN_MODE_DESC = {
+        full: '모든 행을 다시 읽어 최신으로 (기본)',
+        incompleteRecheck: '빈 행 채우기 + 삭제 표시 행 재확인',
+        incomplete: '수치가 빈 행만 채움 (가장 빠름)',
+        deletedRecheck: '삭제 표시 행을 전부 재확인해 오삭제 복구',
+      };
+      function renderRunModeDesc() { $('runModeDesc').textContent = RUN_MODE_DESC[$('runMode').value] || ''; }
+      $('runMode').addEventListener('change', renderRunModeDesc);
+
+      // 상세 설정 패널
+      function showDrawerPanel(p) {
+        document.querySelectorAll('#drawerTabs button').forEach((b) => b.classList.toggle('on', b.dataset.p === p));
+        document.querySelectorAll('#drawer .dpanel').forEach((el) => el.classList.toggle('on', el.dataset.p === p));
+      }
+      function openDrawer(p) {
+        if (p) showDrawerPanel(p);
+        $('drawer').classList.add('open');
+        $('drawerBackdrop').classList.add('open');
+      }
+      function closeDrawer() {
+        $('drawer').classList.remove('open');
+        $('drawerBackdrop').classList.remove('open');
+      }
+      $('openSettingsBtn').addEventListener('click', () => openDrawer());
+      $('closeSettingsBtn').addEventListener('click', closeDrawer);
+      $('drawerBackdrop').addEventListener('click', closeDrawer);
+      document.querySelectorAll('#drawerTabs button').forEach((b) => b.addEventListener('click', () => showDrawerPanel(b.dataset.p)));
+      document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        if ($('drawer').classList.contains('open')) closeDrawer();
+        else $('hospPop').hidden = true;
+      });
+
+      // 사용 순서 안내: 키·대상 탭·플랫폼이 준비됐는지 보고 다음에 할 일을 표시한다.
+      let platformCount = -1;       // 켜진 수집 플랫폼 수(-1 = 아직 모름)
+      let guideAutoShown = false;
+      function renderGuide() {
+        const keyText = ($('keyPath').textContent || '').trim();
+        const keyOk = !!keyText && keyText !== '선택된 파일 없음';
+        const tabOk = !!savedTab;
+        const platOk = platformCount !== 0;
+        const mark = (id, done, next) => {
+          const el = $(id);
+          el.classList.toggle('done', done);
+          el.classList.toggle('next', !done && next);
+          el.querySelector('.mark').textContent = done ? '✓' : el.dataset.n;
+        };
+        mark('gStepKey', keyOk, true);
+        mark('gStepTab', tabOk && platOk, keyOk);
+        mark('gStepRun', false, keyOk && tabOk && platOk);
+        const ready = keyOk && tabOk && platOk;
+        if (!ready && !guideAutoShown) { guideAutoShown = true; $('guide').hidden = false; }
+        $('runHint').textContent = !keyOk ? '먼저 구글 키를 연결하세요'
+          : (!tabOk ? '대상 탭을 먼저 고르세요' : (!platOk ? '수집 플랫폼을 고르세요' : ''));
+        renderRunModeDesc();
+      }
+      ['gStepKey', 'gStepTab', 'gStepRun'].forEach((id, i) => { $(id).dataset.n = String(i + 1); });
+      $('helpBtn').addEventListener('click', () => { $('guide').hidden = !$('guide').hidden; });
+      $('guideClose').addEventListener('click', () => { $('guide').hidden = true; });
+      $('guidePickKey').addEventListener('click', () => { openDrawer('conn'); $('pickKey').click(); });
+      new MutationObserver(() => renderGuide()).observe($('keyPath'), { childList: true, characterData: true, subtree: true });
+
+      // 수집 플랫폼: 첫 화면에서 켜고 끈다(설정의 관리 사이트 목록에 프리셋을 넣고 빼는 것과 같다).
+      const PLATFORMS = [
+        { el: 'platXhs', partition: 'persist:xhs', name: '샤오홍슈', url: 'https://www.xiaohongshu.com' },
+        { el: 'platDouyin', partition: 'persist:douyin', name: '도우인', url: 'https://www.douyin.com' },
+      ];
+      async function renderLoginSites() {
+        const cfg = await window.api.getConfig();
+        const sites = cfg.loginSites || [];
+        let on = 0;
+        for (const p of PLATFORMS) {
+          const has = sites.some((s) => s && s.partition === p.partition);
+          $(p.el).checked = has;
+          if (has) on++;
+        }
+        platformCount = on;
+        $('platHelp').textContent = on ? '체크한 플랫폼의 링크만 수집' : '하나 이상 골라야 수집합니다';
+        $('platHelp').classList.toggle('warn', !on);
+        renderGuide();
+      }
+      PLATFORMS.forEach((p) => {
+        $(p.el).addEventListener('change', async (e) => {
+          const cfg = await window.api.getConfig();
+          const site = (cfg.loginSites || []).find((s) => s && s.partition === p.partition);
+          let res = null;
+          if (e.target.checked && !site) res = await window.api.addLoginSite({ name: p.name, url: p.url });
+          else if (!e.target.checked && site) res = await window.api.removeLoginSite(site.id);
+          if (res && res.error) appendLog('[플랫폼 변경 실패] ' + res.error);
+          renderLoginSites();
+        });
+      });
+      // 실행 중에는 플랫폼을 바꿔도 이번 실행에 반영되지 않으므로 잠근다.
+      window.api.onRunState((state) => {
+        const running = !!(state && state.running);
+        PLATFORMS.forEach((p) => { $(p.el).disabled = running; });
+      });
+
+      // 병원 펼침 목록
+      function renderHospBtn() {
+        const boxes = [...document.querySelectorAll('.hosp-cb:not(:disabled)')];
+        const checked = boxes.filter((b) => b.checked).length;
+        $('hospBtnText').textContent = !boxes.length ? '전체 병원'
+          : (checked === boxes.length ? '전체 병원 (' + boxes.length + '곳)' : checked + '곳 선택');
+      }
+      $('hospBtn').addEventListener('click', (e) => { e.stopPropagation(); $('hospPop').hidden = !$('hospPop').hidden; });
+      document.addEventListener('click', (e) => { if (!$('hospWrap').contains(e.target)) $('hospPop').hidden = true; });
+      $('hospitalList').addEventListener('change', renderHospBtn);
+      $('toggleAllHosp').addEventListener('click', () => setTimeout(renderHospBtn, 0));
+      new MutationObserver(renderHospBtn).observe($('hospitalList'), { childList: true });
 
       // 저장된 대상 탭 값: '' | 'auto' | 탭명
       let savedTab = '';
 
-      // ---------- 탭 전환 ----------
-      document.querySelectorAll('.tabbar button').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const target = btn.dataset.tab;
-          document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b === btn));
-          $('panel-settings').classList.toggle('active', target === 'settings');
-          $('panel-login').classList.toggle('active', target === 'login');
-        });
-      });
-
       // ---------- 실행 버튼 활성화 ----------
       function syncRunEnabled() {
         $('runBtn').disabled = !savedTab;
+        renderGuide();
       }
 
       async function loadCfg() {
@@ -580,7 +1045,9 @@
         $('ingestDryRun').checked = !!cfg.ingestDryRun;
         $('ingestBaseUrl').value = cfg.ingestBaseUrl || '';
         refreshIngest();
-        $('curVerLabel').textContent = cfg.appVersion ? '현재 v' + cfg.appVersion : '';
+        $('curVerLabel').textContent = cfg.appVersion ? '현재 버전 v' + cfg.appVersion : '';
+        $('verBadge').textContent = cfg.appVersion ? 'v' + cfg.appVersion : '';
+        $('verBadge').style.display = cfg.appVersion ? '' : 'none';
         syncRunEnabled();
       }
 
@@ -968,70 +1435,6 @@
         window.api.openExternal('https://cloud.google.com/iam/docs/keys-create-delete?hl=ko')
       );
 
-      // ---------- 관리 사이트 ----------
-      async function renderLoginSites() {
-        const cfg = await window.api.getConfig();
-        const sites = cfg.loginSites || [];
-        const container = $('loginSites');
-        container.innerHTML = '';
-        if (!sites.length) {
-          const empty = document.createElement('div');
-          empty.className = 'hint';
-          empty.style.marginTop = '0';
-          empty.textContent = '관리할 사이트를 추가하세요. 목록에 없는 사이트의 링크는 수집하지 않고 넘어갑니다.';
-          container.appendChild(empty);
-          return;
-        }
-        for (const site of sites) {
-          const chip = document.createElement('div');
-          chip.className = 'chip';
-
-          const name = document.createElement('span');
-          name.className = 'chip-name';
-          name.textContent = site.name;
-          chip.appendChild(name);
-
-          const delBtn = document.createElement('button');
-          delBtn.className = 'del';
-          delBtn.textContent = '✕';
-          delBtn.title = '삭제';
-          delBtn.addEventListener('click', async () => {
-            const res = await window.api.removeLoginSite(site.id);
-            if (res && res.error) appendLog('[사이트 삭제 실패] ' + res.error);
-            else renderLoginSites();
-          });
-          chip.appendChild(delBtn);
-
-          container.appendChild(chip);
-        }
-      }
-
-      $('addSiteBtn').addEventListener('click', async () => {
-        const name = $('newSiteName').value.trim();
-        const url = $('newSiteUrl').value.trim();
-        const res = await window.api.addLoginSite({ name, url });
-        if (res && res.error) {
-          appendLog('[사이트 추가 실패] ' + res.error);
-        } else {
-          $('newSiteName').value = '';
-          $('newSiteUrl').value = '';
-          renderLoginSites();
-        }
-      });
-
-      // 빠른 추가: 프리셋 name/url로 add-login-site 호출.
-      async function quickAddSite(name, url) {
-        const res = await window.api.addLoginSite({ name, url });
-        if (res && res.error) appendLog('[사이트 추가 실패] ' + res.error);
-        else renderLoginSites();
-      }
-      $('addXhsBtn').addEventListener('click', () =>
-        quickAddSite('샤오홍슈', 'https://www.xiaohongshu.com')
-      );
-      $('addDouyinBtn').addEventListener('click', () =>
-        quickAddSite('도우인', 'https://www.douyin.com')
-      );
-
       $('runBtn').addEventListener('click', async () => {
         $('summary').textContent = '';
         await window.api.runNow({ only: selectedHospitals() });
@@ -1041,22 +1444,19 @@
 
       // 로그 지우기: 현재 로그를 백업 후 화면 비움. 실행 중 눌러도 이후 로그는 계속 쌓임.
       $('clearLogBtn').addEventListener('click', async () => {
-        const res = await window.api.clearLog(logEl.textContent);
+        const res = await window.api.clearLog(logText());
         if (res && res.ok) {
-          logEl.textContent = '';
-          appendLog('로그를 백업 후 지웠습니다.');
+          clearLogView();
+          appendLog('기록을 파일로 백업한 뒤 비웠습니다.');
         } else {
-          appendLog('[로그 지우기 실패] ' + ((res && res.error) || '알 수 없는 오류'));
+          appendLog('[기록 지우기 실패] ' + ((res && res.error) || '알 수 없는 오류'));
         }
       });
 
       // 이전 세션 로그: 로그 영역 상단에 구분선과 함께 먼저 표시(현재 세션 로그가 이어짐)
       window.api.onLogHistory((lines) => {
         if (!lines || !lines.length) return;
-        const prev = logEl.textContent;
-        logEl.textContent =
-          '── 이전 로그 ──\n' + lines.join('\n') + '\n── 현재 세션 ──\n' + prev;
-        logEl.scrollTop = logEl.scrollHeight;
+        prependLogHistory(lines);
       });
 
 
@@ -1398,7 +1798,7 @@
           '<span>병원 <b>' + s.hospitals + '</b></span>' +
           '<span>갱신 셀 <b>' + s.updatedCells + '</b></span>' +
           '<span>신규 삭제 <b>' + s.newDeleted + '</b></span>' +
-          '<span>dead <b>' + s.deadRows + '</b></span>' +
+          '<span>죽은 링크 <b>' + s.deadRows + '</b></span>' +
           '<span>스킵 <b>' + s.skipped + '</b></span>' +
           '<span>오류 <b>' + s.errors.length + '</b></span>';
         renderErrors(s.errors || []);

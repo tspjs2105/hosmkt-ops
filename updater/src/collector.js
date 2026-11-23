@@ -616,12 +616,42 @@ async function loadWithTimeout(win, url, opts) {
   }
 }
 
+// 2.0.10: 앞 페이지를 "실제로" 비운다.
+//  · 실측(11/19): 게스트로 연 게시물 페이지는 로드 뒤 1초쯤 /login 이동을 여러 번 시도한다(우리가 막는 그 이동).
+//    그 시도가 진행 중일 때 다음 주소를 열면 페이지의 시도가 우리 이동을 취소시키고(ERR_ABORTED), 그 시도는 다시
+//    우리가 막으므로 창이 앞 게시물에 그대로 남는다 → 다음 행이 "다른 게시물로 이동"으로 판정됐다.
+//  · loadURL 약속은 페이지의 같은-문서 이동(떠날 때의 replaceState)에도 풀리므로 about:blank가 실제로 자리 잡았는지는
+//    주소로 확인해야 한다. 종전 코드는 약속만 믿어 about:blank가 한 번도 자리 잡지 않았다.
+//  · 비운 뒤에는 방해할 페이지가 없으므로 다음 이동이 취소되지 않는다. 끝내 못 비우면 그대로 진행(판정은 mismatch가 지킨다).
+const BLANK_TRIES = 5;
+const BLANK_CHECKS = 6;
+const BLANK_CHECK_MS = 100;
+function isBlankNow(win) {
+  try { return !!win && !win.isDestroyed() && win.webContents.getURL() === 'about:blank'; } catch (_) { return false; }
+}
+async function blankPage(win, opts) {
+  const o = opts || {};
+  const load = o.load || ((w) => loadWithTimeout(w, 'about:blank'));
+  const isBlank = o.isBlank || isBlankNow;
+  const wait = o.wait || sleep;
+  if (!win || (win.isDestroyed && win.isDestroyed())) return false;
+  for (let i = 0; i < BLANK_TRIES; i++) {
+    await load(win);
+    for (let j = 0; j < BLANK_CHECKS; j++) {
+      if (isBlank(win)) return true;
+      await wait(BLANK_CHECK_MS);
+    }
+  }
+  return isBlank(win);
+}
+
 async function loadAndExtract(win, url) {
   const want = xhsNoteId(url);
   // 창 재사용 대비: 이전 게시물 페이지를 비워 nav 실패 시
   // 이전 글 수치가 현재 행으로 오염되는 것을 차단.
   // 타임아웃 필수: 렌더러가 먹통이면 about:blank도 무한 대기 → 워커 프리즈.
-  await loadWithTimeout(win, 'about:blank');
+  // 2.0.10: 약속이 아니라 주소로 비워졌는지 확인(blankPage 설명 참고).
+  await blankPage(win);
   try { win.lastBlockedNav = null; } catch (_) { /* 무시 */ }
   // referer를 피드로 지정 — 게시물 직행(referer 없음)은 위험제어 신호가 됨.
   await loadWithTimeout(win, normalizeXhsUrl(url), { httpReferrer: 'https://www.xiaohongshu.com/explore' });
@@ -894,7 +924,148 @@ async function confirmDeletedMobile(win, url) {
   return (await mobileHealthy(win)) ? 'deleted' : 'unknown';
 }
 
+// ---------- 2.0.9: 도우인 공유 페이지 ----------
+// 앱 밖으로 공유한 링크가 열리는 공개 페이지(www.iesdouyin.com/share/video/<id>/). 로그인·서명 없이 서버가
+// 좋아요·댓글·저장 수를 HTML 안 window._ROUTER_DATA에 넣어 주고, 삭제된 게시물은 filter_list에 사유
+// (status_deleted)를 명시한다. 실측(11/17): 수집 창이 퍼즐에 5시간 막혀 있는 동안 같은 PC에서 5/5 정상,
+// 값은 수집 창이 적은 것과 일치, 3일 규칙으로 삭제 처리한 2건 모두 status_deleted, '의심삭제 1일째' 1건은 살아 있었음.
+// 첫 요청은 익명 방문자 쿠키(ttwid)만 내려오고 본문이 비어 있다 → 그 쿠키로 한 번 더 요청한다(브라우저와 같은 흐름).
+// 시트 링크는 건드리지 않는다 — 링크에서 뽑은 게시물 ID로 주소를 만든다. 조회수는 이 페이지에서 0으로만 온다(미사용).
+const DOUYIN_SHARE_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+const DOUYIN_SHARE_TIMEOUT_MS = 20000;
+let douyinShareCookie = ''; // 'ttwid=…' — 프로세스 동안만 보관(파일에 쓰지 않음)
+
+function douyinShareUrl(id) {
+  return `https://www.iesdouyin.com/share/video/${id}/`;
+}
+
+// HTML에서 window._ROUTER_DATA = {...} 를 괄호 짝 맞춰 잘라 JSON으로 읽는다. 실패하면 null.
+function extractRouterData(html) {
+  const h = String(html || '');
+  const i = h.indexOf('window._ROUTER_DATA');
+  if (i < 0) return null;
+  const j = h.indexOf('{', i);
+  if (j < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let k = j; k < h.length; k++) {
+    const c = h.charCodeAt(k);
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === 92) esc = true; // 역슬래시
+      else if (c === 34) inStr = false; // "
+    } else if (c === 34) inStr = true;
+    else if (c === 123) depth++; // {
+    else if (c === 125) { // }
+      depth--;
+      if (depth === 0) {
+        try { return JSON.parse(h.slice(j, k + 1)); } catch (e) { return null; }
+      }
+    }
+  }
+  return null;
+}
+
+// 공유 페이지 HTML 판정(순수 함수). expectId = 요청한 게시물 ID — 다른 게시물의 수치는 절대 돌려주지 않는다.
+//  { kind:'ok', id, like, save, cmt, author }   author.fans는 이 페이지에 없어 null(기존 값 유지)
+//  { kind:'deleted', id, reason }               filter_reason에 status_deleted 명시
+//  { kind:'hidden', id, reason }                그 밖의 사유(비공개·심사 중·계정 제재 등) — 삭제로 보지 않는다
+//  { kind:'empty' }                             본문 없음(익명 쿠키 필요) → 호출부가 1회 재요청
+//  { kind:'unknown', detail }
+function parseDouyinShare(html, expectId) {
+  const data = extractRouterData(html);
+  if (!data || !data.loaderData || typeof data.loaderData !== 'object') return { kind: 'unknown', detail: '공유 페이지 형식 다름' };
+  let info = null, sawPage = false;
+  for (const v of Object.values(data.loaderData)) {
+    if (!v || typeof v !== 'object') continue;
+    if ('itemId' in v || 'videoInfoRes' in v) sawPage = true;
+    if (v.videoInfoRes && typeof v.videoInfoRes === 'object') { info = v.videoInfoRes; break; }
+  }
+  if (!info) return sawPage ? { kind: 'empty' } : { kind: 'unknown', detail: '공유 페이지 형식 다름' };
+  const items = Array.isArray(info.item_list) ? info.item_list : [];
+  const filters = Array.isArray(info.filter_list) ? info.filter_list : [];
+  const want = expectId ? String(expectId) : null;
+  const item = want ? items.find((x) => x && String(x.aweme_id) === want) : items[0];
+  if (item) {
+    const st = item.statistics || {};
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+    if (num(st.digg_count) === null) return { kind: 'unknown', detail: '공유 페이지 수치 없음' };
+    const a = item.author || {};
+    const shortId = a.short_id && String(a.short_id) !== '0' ? String(a.short_id) : null;
+    return {
+      kind: 'ok',
+      id: String(item.aweme_id),
+      like: num(st.digg_count),
+      save: num(st.collect_count),
+      cmt: num(st.comment_count),
+      author: { nickname: a.nickname || null, fans: null, profileUrl: null, douyinId: a.unique_id ? String(a.unique_id) : shortId },
+    };
+  }
+  const f = want ? filters.find((x) => x && String(x.aweme_id) === want) : filters[0];
+  if (f) {
+    const reason = String(f.filter_reason || '');
+    return { kind: /status_deleted/.test(reason) ? 'deleted' : 'hidden', id: String(f.aweme_id), reason };
+  }
+  return { kind: 'unknown', detail: '공유 페이지에 해당 게시물 없음' };
+}
+
+// 공유 페이지 1건 요청. 창을 열지 않는 단순 GET(영상·스크립트를 받지 않아 가볍다). 실패는 전부 unknown —
+// 호출부(runner)가 기존 수집 창 경로로 넘긴다. fetchImpl은 테스트용 주입.
+async function fetchDouyinShare(url, { fetchImpl, emptyWaitMs } = {}) {
+  const f = fetchImpl || globalThis.fetch;
+  if (typeof f !== 'function') return { kind: 'unknown', detail: 'fetch 없음' };
+  const target = normalizeDouyinUrl(url);
+  let id = douyinPostId(target);
+  const get = async (u) => {
+    const headers = {
+      'User-Agent': DOUYIN_SHARE_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      Referer: 'https://www.iesdouyin.com/',
+    };
+    if (douyinShareCookie) headers.Cookie = douyinShareCookie;
+    const res = await f(u, { headers, redirect: 'follow', signal: AbortSignal.timeout(DOUYIN_SHARE_TIMEOUT_MS) });
+    try {
+      const sc = res.headers && typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      for (const c of sc) {
+        const m = /^ttwid=([^;]+)/.exec(c);
+        if (m) douyinShareCookie = `ttwid=${m[1]}`;
+      }
+    } catch (e) { /* 쿠키 없음 — 무시 */ }
+    return { status: res.status, finalUrl: res.url || u, html: res.status === 200 ? await res.text() : '' };
+  };
+  try {
+    let r;
+    if (id) {
+      r = await get(douyinShareUrl(id));
+    } else {
+      // v.douyin.com 단축 링크: 따라가서 풀린 주소에서 ID를 얻는다(그 응답이 곧 공유 페이지).
+      if (!/^https?:\/\/v\.douyin\.com\//i.test(target)) return { kind: 'unknown', detail: '게시물 ID 없음' };
+      r = await get(target);
+      const m = /\/share\/(?:video|note|slides)\/(\d{15,20})/.exec(r.finalUrl);
+      id = m ? m[1] : douyinPostId(r.finalUrl);
+      if (!id) return { kind: 'unknown', detail: '단축 링크가 게시물로 풀리지 않음' };
+    }
+    if (r.status !== 200) return { kind: 'unknown', id, detail: `공유 페이지 HTTP ${r.status}` };
+    let out = parseDouyinShare(r.html, id);
+    // 첫 응답은 본문 없이 익명 쿠키(ttwid)만 주는데, 그 쿠키조차 두세 번째 응답에야 올 때가 있다(2026-11-17 첫 실행에서 확인).
+    // 본문이 비면 쿠키를 받았든 아니든 최대 3회 더 요청한다.
+    for (let i = 0; i < 3 && out.kind === 'empty'; i++) {
+      await sleep(emptyWaitMs == null ? 700 + i * 500 : emptyWaitMs);
+      r = await get(douyinShareUrl(id));
+      if (r.status !== 200) return { kind: 'unknown', id, detail: `공유 페이지 HTTP ${r.status}` };
+      out = parseDouyinShare(r.html, id);
+    }
+    if (out.kind === 'empty') return { kind: 'unknown', id, detail: '공유 페이지 본문 비어 있음' };
+    return { ...out, id: out.id || id };
+  } catch (e) {
+    return { kind: 'unknown', id, detail: `공유 페이지 요청 실패(${String((e && (e.name || e.message)) || e).slice(0, 30)})` };
+  }
+}
+
 module.exports = {
+  fetchDouyinShare,
+  parseDouyinShare,
+  extractRouterData,
   PARTITION,
   DOUYIN_PARTITION,
   BETWEEN_POSTS_MS,
@@ -947,6 +1118,7 @@ module.exports = {
   nextXhsPartition,
   nextDouyinPartition,
   makeCollectorWindow,
+  blankPage,
   makeMobileWindow,
   confirmDeletedMobile,
   collectPost,
@@ -1209,6 +1381,89 @@ if (require.main === module) {
   assert.deepStrictEqual(douyinResolvedId('https://www.douyin.com/video/7697190272745176394?prev=1'), { id: '7697190272745176394' });
   assert.deepStrictEqual(douyinResolvedId('https://www.douyin.com/jingxuan?modal_id=7671955390250745723'), { foreign: true }, '피드 modal_id는 원 영상이 아니다');
   assert.deepStrictEqual(douyinResolvedId('about:blank'), {});
+
+  // 2.0.9: 도우인 공유 페이지 판정
+  {
+    const page = (inner) => `<html><script>window._ROUTER_DATA = ${JSON.stringify({ loaderData: { video_layout: null, 'video_(id)/page': inner } })}</script></html>`;
+    const item = (id, st, author) => ({ aweme_id: id, desc: '제목 "따옴표" {중괄호} \\ 역슬래시', statistics: st, author: author || { nickname: '닉', unique_id: 'derna_01', short_id: '65420944235' } });
+    const A = '7706842192447194850', B = '7703566199463906600';
+    const ok = parseDouyinShare(page({ itemId: A, videoInfoRes: { status_code: 0, filter_list: [], item_list: [item(A, { digg_count: 2, comment_count: 0, collect_count: 5, share_count: 1, play_count: 0 })] } }), A);
+    assert.deepStrictEqual({ kind: ok.kind, id: ok.id, like: ok.like, save: ok.save, cmt: ok.cmt }, { kind: 'ok', id: A, like: 2, save: 5, cmt: 0 });
+    assert.deepStrictEqual(ok.author, { nickname: '닉', fans: null, profileUrl: null, douyinId: 'derna_01' });
+    // 抖音号이 비면 short_id, short_id '0'은 아이디가 아니다
+    assert.strictEqual(parseDouyinShare(page({ itemId: A, videoInfoRes: { item_list: [item(A, { digg_count: 1 }, { nickname: 'x', unique_id: '', short_id: '0' })] } }), A).author.douyinId, null);
+    // 저장·댓글 키가 없으면 0이 아니라 null(없는 값을 만들지 않는다)
+    const part = parseDouyinShare(page({ itemId: A, videoInfoRes: { item_list: [item(A, { digg_count: 7 })] } }), A);
+    assert.deepStrictEqual([part.like, part.save, part.cmt], [7, null, null]);
+    // 다른 게시물의 수치는 돌려주지 않는다
+    assert.strictEqual(parseDouyinShare(page({ itemId: A, videoInfoRes: { item_list: [item(B, { digg_count: 99 })] } }), A).kind, 'unknown');
+    // 삭제 명시 / 그 밖의 사유는 삭제가 아니다
+    const del = parseDouyinShare(page({ itemId: B, videoInfoRes: { filter_list: [{ aweme_id: B, filter_reason: 'author_level_ban&status_deleted' }], item_list: [] } }), B);
+    assert.deepStrictEqual(del, { kind: 'deleted', id: B, reason: 'author_level_ban&status_deleted' });
+    assert.strictEqual(parseDouyinShare(page({ itemId: B, videoInfoRes: { filter_list: [{ aweme_id: B, filter_reason: 'status_self_see' }], item_list: [] } }), B).kind, 'hidden');
+    assert.strictEqual(parseDouyinShare(page({ itemId: B, videoInfoRes: { filter_list: [{ aweme_id: A, filter_reason: 'status_deleted' }], item_list: [] } }), B).kind, 'unknown', '남의 삭제 사유로 판정하지 않는다');
+    // 익명 쿠키 전: 본문 없음 → empty / 형식이 다르면 unknown
+    assert.strictEqual(parseDouyinShare(page({ itemId: A, webId: '1' }), A).kind, 'empty');
+    assert.strictEqual(parseDouyinShare('<html>验证码</html>', A).kind, 'unknown');
+    assert.strictEqual(parseDouyinShare('window._ROUTER_DATA = {"loaderData":{', A).kind, 'unknown');
+    assert.strictEqual(parseDouyinShare(page({ itemId: A, videoInfoRes: { item_list: [item(A, { digg_count: '2' })] } }), A).kind, 'unknown', '숫자가 아닌 수치는 쓰지 않는다');
+
+    // fetchDouyinShare: 첫 응답 빈 본문+쿠키 → 쿠키로 재요청 / 단축 링크는 풀린 주소에서 ID / HTTP 오류·예외는 unknown
+    const calls = [];
+    const mkRes = (status, url, html, cookies) => ({ status, url, headers: { getSetCookie: () => cookies || [] }, text: async () => html });
+    const live = page({ itemId: A, videoInfoRes: { filter_list: [], item_list: [item(A, { digg_count: 3, comment_count: 1, collect_count: 0 })] } });
+    const fake = async (u, o) => {
+      calls.push({ u, cookie: o.headers.Cookie || '' });
+      if (/v\.douyin\.com/.test(u)) return mkRes(200, `https://www.iesdouyin.com/share/video/${A}/?region=KR`, o.headers.Cookie ? live : page({ itemId: A }), ['ttwid=abc123; Path=/; HttpOnly']);
+      if (u.includes(B)) return mkRes(403, u, '');
+      return mkRes(200, u, o.headers.Cookie ? live : page({ itemId: A }), ['ttwid=abc123; Path=/; HttpOnly']);
+    };
+    douyinShareCookie = '';
+    const r1 = await fetchDouyinShare(`https://www.douyin.com/user/self?modal_id=${A}`, { fetchImpl: fake });
+    assert.deepStrictEqual([r1.kind, r1.like, r1.cmt, r1.save, r1.id], ['ok', 3, 1, 0, A]);
+    assert.deepStrictEqual(calls.map((c) => c.cookie), ['', 'ttwid=abc123'], '빈 본문이면 받은 쿠키로 재요청(본문이 오면 멈춘다)');
+    assert.ok(calls.every((c) => c.u === `https://www.iesdouyin.com/share/video/${A}/`));
+    douyinShareCookie = '';
+    const r2 = await fetchDouyinShare('https://v.douyin.com/AbCdEf/ 复制此链接', { fetchImpl: fake });
+    assert.deepStrictEqual([r2.kind, r2.id, r2.like], ['ok', A, 3], '단축 링크');
+    assert.strictEqual((await fetchDouyinShare(`https://www.douyin.com/video/${B}`, { fetchImpl: fake })).kind, 'unknown');
+    assert.strictEqual((await fetchDouyinShare(`https://www.douyin.com/video/${A}`, { fetchImpl: async () => { throw new Error('net'); } })).kind, 'unknown');
+    assert.strictEqual((await fetchDouyinShare('https://www.douyin.com/user/MS4wLjAB', { fetchImpl: fake })).kind, 'unknown', '게시물 ID 없는 링크는 요청하지 않는다');
+    // 쿠키가 세 번째 응답에야 오는 경우(실측): 빈 본문이면 쿠키 없이도 다시 요청해 네 번째에 수치를 얻는다. 끝내 비면 unknown.
+    douyinShareCookie = '';
+    let n = 0;
+    const late = async (u, o) => { n++; return mkRes(200, u, o.headers.Cookie ? live : page({ itemId: A }), n >= 3 ? ['ttwid=late1; Path=/'] : []); };
+    const r3 = await fetchDouyinShare(`https://www.douyin.com/video/${A}`, { fetchImpl: late, emptyWaitMs: 0 });
+    assert.deepStrictEqual([r3.kind, r3.like, n], ['ok', 3, 4], '쿠키가 늦게 와도 재요청으로 수치를 얻는다');
+    douyinShareCookie = '';
+    n = 0;
+    const never = async (u) => { n++; return mkRes(200, u, page({ itemId: A }), []); };
+    assert.strictEqual((await fetchDouyinShare(`https://www.douyin.com/video/${A}`, { fetchImpl: never, emptyWaitMs: 0 })).kind, 'unknown');
+    assert.strictEqual(n, 4, '빈 본문 재요청은 3회까지만');
+    douyinShareCookie = '';
+  }
+  // blankPage(2.0.10): 약속이 풀려도 주소가 about:blank가 아니면 다시 비운다(실제 창 없이 가짜로 검사).
+  {
+    const mk = (blankAfterLoads) => {
+      const w = { loads: 0, isDestroyed: () => false };
+      return { w, opts: { load: async (x) => { x.loads++; }, isBlank: (x) => x.loads >= blankAfterLoads, wait: async () => {} } };
+    };
+    const a = mk(1);
+    assert.strictEqual(await blankPage(a.w, a.opts), true);
+    assert.strictEqual(a.w.loads, 1, '바로 비워지면 한 번만 연다');
+    const b = mk(3);
+    assert.strictEqual(await blankPage(b.w, b.opts), true);
+    assert.strictEqual(b.w.loads, 3, '안 비워졌으면 다시 비운다');
+    const c = mk(99);
+    assert.strictEqual(await blankPage(c.w, c.opts), false);
+    assert.strictEqual(c.w.loads, BLANK_TRIES, '끝내 못 비우면 상한에서 멈춘다(무한 반복 없음)');
+    assert.strictEqual(await blankPage(null), false);
+    assert.strictEqual(await blankPage({ isDestroyed: () => true }), false);
+    let checks = 0;
+    const d = { loads: 0, isDestroyed: () => false };
+    assert.strictEqual(await blankPage(d, { load: async (x) => { x.loads++; }, isBlank: () => ++checks >= 3, wait: async () => {} }), true);
+    assert.strictEqual(d.loads, 1, '주소가 조금 늦게 바뀌면 다시 열지 않고 기다린다');
+  }
   console.log('collector.js 셀프테스트 통과');
   })();
 }

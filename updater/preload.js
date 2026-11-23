@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('api', {
   checkUpdate: () => ipcRenderer.invoke('check-update'),
   stopRun: () => ipcRenderer.invoke('stop-run'),
   clearLog: (text) => ipcRenderer.invoke('clear-log', text),
+  openLogFolder: () => ipcRenderer.invoke('open-log-folder'),
   onLog: (cb) => ipcRenderer.on('log', (_e, line) => cb(line)),
   onLogHistory: (cb) => ipcRenderer.on('log-history', (_e, lines) => cb(lines)),
   onRunState: (cb) => ipcRenderer.on('run-state', (_e, state) => cb(state)),

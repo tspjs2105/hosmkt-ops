@@ -35,6 +35,14 @@ const slackNotifier = require('./src/slack-notifier');
 const outboxMod = require('./src/outbox');
 const dbSink = require('./src/db-sink');
 const ingestToken = require('./src/ingest-token');
+// 2.0.9: 분석용 관측 기록 — 서버 연동과 무관하게 PC(userData/analysis)에 월별 파일로 남긴다.
+const obsLogMod = require('./src/obs-log');
+let obsLog = null;
+function getObsLog() {
+  if (obsLog) return obsLog;
+  try { obsLog = obsLogMod.open({ dir: path.join(app.getPath('userData'), 'analysis'), version: app.getVersion() }); } catch (e) { obsLog = null; }
+  return obsLog;
+}
 
 let mainWindow = null;
 let cronJob = null;
@@ -159,6 +167,35 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   });
   mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
+  // 2.0.9: 수집 중에 창을 닫으면 창만 사라지고 수집은 화면 없이 계속 돌았다(다시 켜면 이중 실행 위험).
+  // 실행 중에는 닫기 전에 묻고, 종료를 고르면 정지 요청 → 현재 게시물까지 처리·기록한 뒤 앱을 끝낸다.
+  let closingAfterStop = false;
+  mainWindow.on('close', (ev) => {
+    if (!isRunning || closingAfterStop) return;
+    ev.preventDefault();
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning',
+      title: 'HosMKT 수치 갱신기',
+      message: '지금 수집이 진행 중입니다.',
+      detail: '창을 닫으면 수집을 멈추고 프로그램을 끝냅니다. 끝낸 병원은 기록되어 있어 다음 실행 때 이어서 진행합니다.',
+      buttons: ['계속 수집하기', '수집을 멈추고 종료'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (choice !== 1) return;
+    closingAfterStop = true;
+    if (currentControl) currentControl.stopped = true;
+    sendLog('창 닫기 — 정지 요청됨. 현재 게시물 처리 후 프로그램을 끝냅니다.');
+    sendRunState();
+    const t0 = Date.now();
+    const timer = setInterval(() => {
+      if (isRunning && Date.now() - t0 < 60000) return;
+      clearInterval(timer);
+      app.quit();
+      setTimeout(() => app.exit(0), 5000); // 수집 창이 남아 종료가 막히는 경우 대비
+    }, 500);
+  });
 }
 
 function sendLog(msg) {
@@ -328,6 +365,7 @@ async function executeRun(trigger = 'manual', only = null, onlyTabs = null) {
       config: cfg, log: sendLog, resume, journal, control: currentControl, only, onlyTabs, runMode,
       notify, lastDouyinUrl: loadState().lastDouyinUrl, dyRedirects: loadState().dyRedirects || {},
       sink: runSink,
+      obsLog: getObsLog(), // 2.0.9
     });
     // 도우인 마지막 URL을 상태에 반영(다음 실행에 재사용). 1.9.16: 리다이렉트 이력도 보존.
     if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
@@ -448,6 +486,7 @@ async function executeQueue() {
           only: null, onlyTabs: null, runMode, notify, lastDouyinUrl: loadState().lastDouyinUrl, // 1.9.14: 큐에서도 퍼즐 알림
           dyRedirects: loadState().dyRedirects || {},
           sink: queueSink, // 2.0.0
+          obsLog: getObsLog(), // 2.0.9
         });
         if (summary.lastDouyinUrl) saveState({ lastDouyinUrl: summary.lastDouyinUrl });
         saveState({ dyRedirects: summary.dyRedirects || {} });
@@ -745,12 +784,22 @@ ipcMain.handle('list-hospitals', async () => {
   try {
     const { sheets } = makeSheetsClient(cfg.serviceKeyPath);
     // 병원 선택 미리보기용 — 지정 탭이면 그 탭, 그 외(all/range/auto)는 현재 연·월 탭으로 미리보기.
+    // 2.0.9: 마스터를 바꾸면 이전 마스터의 지정 탭('26년 10월')이 설정에 남아
+    // 'Unable to parse range'로 실패하던 문제 — 탭이 실제로 있는지 먼저 확인하고 이유를 알려 준다.
+    const allTabs = await getSheetTabs(sheets, cfg.masterSheetId);
+    const lastMonthTab = allTabs.filter((t) => /\d+\s*월$/.test(String(t).trim())).pop();
+    const latestHint = lastMonthTab ? ` (이 마스터의 가장 최근 월 탭: '${lastMonthTab}')` : '';
     let monthTab;
     if (cfg.masterTab && cfg.masterTab !== 'auto' && cfg.masterTab !== 'all' && cfg.masterTab !== 'range') {
       monthTab = cfg.masterTab;
+      if (!allTabs.includes(monthTab)) {
+        return { error: `이 마스터에는 '${monthTab}' 탭이 없습니다 — 대상 탭을 다시 고르세요${latestHint}` };
+      }
     } else {
-      const allTabs = await getSheetTabs(sheets, cfg.masterSheetId);
-      monthTab = currentYearMonthTab(allTabs) || currentMonthTabName();
+      monthTab = currentYearMonthTab(allTabs);
+      if (!monthTab) {
+        return { error: `이 마스터에 이번 달(${currentMonthTabName()}) 탭이 아직 없습니다 — 마스터 시트에 월 탭을 먼저 만들거나 대상 탭을 지정하세요${latestHint}` };
+      }
     }
     const hospitals = await getMasterHospitals(sheets, cfg.masterSheetId, monthTab);
     return { hospitals: hospitals.map((h) => ({ name: h.name, note: h.note || '' })) };
@@ -767,6 +816,13 @@ ipcMain.handle('stop-run', () => {
   sendLog('정지 요청됨 — 현재 게시물 처리 후 중단.');
   sendRunState();
   return { ok: true };
+});
+
+// 2.0.9: 실행별 기록 파일(run-*.txt)이 있는 폴더 열기.
+ipcMain.handle('open-log-folder', () => {
+  const dir = logsDir();
+  shell.openPath(dir);
+  return { ok: true, dir };
 });
 
 // 로그 지우기: 현재 로그 텍스트를 logs/log-cleared-*.txt로 백업 후 ok 반환.
@@ -808,6 +864,8 @@ app.whenReady().then(async () => {
     }
     if (clearedSites) sendLog('앱 시작 — 사이트 세션 초기화(게스트 모드 보장).');
     rescheduleCron();
+    // 2.0.9: --run-now 로 띄우면 창이 뜬 뒤 한 번 실행한다(무인 실행·점검용). 대화상자가 없는 자동 실행 경로를 쓴다.
+    if (process.argv.includes('--run-now')) setTimeout(() => executeRun('cron', null), 4000);
     // 2.0.0: DB 연동이 켜져 있으면 outbox를 열어 남은 미전송 건수를 화면에 보여준다.
     try { if (loadConfig().dbSyncEnabled) ensureSink(); } catch (e) { /* 무시 */ }
     sendIngestState();

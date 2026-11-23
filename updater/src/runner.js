@@ -11,6 +11,9 @@ const C = require('./collector');
 // 이 경로는 절대 수집을 막지 않는다: sink가 없거나 토글이 꺼져 있으면 전부 no-op이고,
 // 예외는 여기서 삼킨다(서버 문제로 시트 저장·수집 결과를 잃지 않게).
 let activeSink = null;
+// 2.0.9: 분석용 관측 기록(obs-log). 서버 연동과 무관하게 항상 남긴다. 없으면(테스트) no-op.
+let activeObsLog = null;
+let curMonthTab = ''; // 지금 처리 중인 마스터 월 탭(관측 기록에 싣는다)
 // 2.0.2: 시트 쓰기 큐(run() 수명). 스탬프·수치·삭제날짜 전부 여기로 모아 배치 쓰기. 없으면(테스트) 즉시 쓰기로 폴백.
 let activeWriteQ = null;
 const WQ = require('./write-queue');
@@ -37,20 +40,22 @@ function setObsCtx(ctx) { obsCtx = ctx; }
 
 // 관측 1건 방출. kind: 'ok'|'deleted'|'login_required'|'blocked'|'link_error'|'unverified'
 function noteObs(kind, opts) {
-  if (!activeSink || !obsCtx) return;
-  try {
-    activeSink.observe({
-      runId: obsCtx.runId,
-      platform: obsCtx.platform,
-      postId: obsCtx.postId,
-      kind,
-      metrics: (opts && opts.metrics) || null,
-      platformEvidence: !!(opts && opts.platformEvidence),
-      detail: (opts && opts.detail) || null,
-      source: obsCtx.source,
-      sheetTitle: obsCtx.tab,
-    });
-  } catch (e) { /* 관측 실패가 수집을 멈추면 안 된다 */ }
+  if (!obsCtx || (!activeSink && !activeObsLog)) return;
+  const o = {
+    runId: obsCtx.runId,
+    platform: obsCtx.platform,
+    postId: obsCtx.postId,
+    kind,
+    metrics: (opts && opts.metrics) || null,
+    platformEvidence: !!(opts && opts.platformEvidence),
+    detail: (opts && opts.detail) || null,
+    source: obsCtx.source,
+    sheetTitle: obsCtx.tab,
+    hospital: obsCtx.hospital || null,   // 분석용 기록에만 쓰인다
+    monthTab: obsCtx.month || null,
+  };
+  if (activeSink) { try { activeSink.observe(o); } catch (e) { /* 관측 실패가 수집을 멈추면 안 된다 */ } }
+  if (activeObsLog) { try { activeObsLog.observe(o); } catch (e) { /* 위와 같음 */ } }
 }
 
 // 모아둔 관측을 서버로 내보낸다. 실패해도 outbox에 남으므로 여기서는 조용히 넘어간다.
@@ -293,17 +298,29 @@ function douyinSessionTag(summary) {
 }
 // 도우인 퍼즐이 풀릴 때까지 그 자리에서 대기(정지에만 반응). 알림 10분·30분·1시간·이후 매시간. 요청 없음(DOM 확인만).
 // 2.0.3: 이월 폐지 — 퍼즐이 뜬 링크에서 멈춰 기다렸다가 같은 링크를 다시 연다. 창을 닫으면 다시 띄워 그 링크를 연다.
+// 2.0.9: 대기 상한(DY_PUZZLE_WAIT_MAX_MIN). 종전 무기한 대기는 새벽 자동 실행을 5~63시간 멈춰 세웠다(11/8~11/17 실측).
+//   상한을 넘기면 이번 실행에서는 수집 창 경로를 닫고(summary.dyDesktopOff) 나머지 행을 계속한다 — 도우인은
+//   공유 페이지가 주 경로라 대부분 영향이 없다. 반환: 풀림 true / 상한 초과·이미 중단 false.
+const DY_PUZZLE_WAIT_MAX_MIN = 10;
 async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary, url }) {
+  if (summary.dyDesktopOff) return false;
   const open = () => { const d = wins.ensureDouyin(); try { d.show(); } catch (_) { /* 무시 */ } return d; };
   let dwin = open();
   summary.dyPuzzles++;
   const startedAt = Date.now();
   const schedule = [10, 30, 60];
   let nextIdx = 0, nextAtMin = schedule[0];
-  emit(`⏸ 도우인 퍼즐 — 수집 창에서 풀어주세요. 풀릴 때까지 이 링크에서 대기(정지 전까지 무기한) (${douyinSessionTag(summary)})`);
-  if (typeof notify === 'function') notify('도우인 퍼즐 해결 필요', `수집 창에서 봇 확인 퍼즐을 풀어주세요. 풀리면 같은 링크부터 이어서 수집합니다. (${douyinSessionTag(summary)})`, { slack: true });
+  emit(`⏸ 도우인 퍼즐 — 수집 창에서 풀어주세요. 최대 ${DY_PUZZLE_WAIT_MAX_MIN}분 대기 후 이 실행에서는 수집 창 없이 계속합니다 (${douyinSessionTag(summary)})`);
+  if (typeof notify === 'function') notify('도우인 퍼즐 해결 필요', `수집 창에서 봇 확인 퍼즐을 풀어주세요. ${DY_PUZZLE_WAIT_MAX_MIN}분 안에 풀리면 같은 링크부터 이어서 수집합니다. (${douyinSessionTag(summary)})`, { slack: true });
   for (;;) {
     await gatedSleep(5000, control);
+    if (Date.now() - startedAt >= DY_PUZZLE_WAIT_MAX_MIN * 60000) {
+      summary.dyDesktopOff = true;
+      emit(`⏭ 도우인 퍼즐 ${DY_PUZZLE_WAIT_MAX_MIN}분 미해결 — 이번 실행은 도우인 수집 창을 닫고 계속합니다(공유 페이지로 못 읽는 도우인 행만 확인불가, 수치 유지)`);
+      if (typeof notify === 'function') notify('도우인 퍼즐 미해결', `${DY_PUZZLE_WAIT_MAX_MIN}분 동안 풀리지 않아 수집 창 없이 계속합니다.`, { slack: true });
+      wins.closeDouyin();
+      return false;
+    }
     if (!wins.douyin || wins.douyin.isDestroyed()) { // 사용자가 창을 닫음 → 다시 띄워 같은 링크를 열고 재확인
       dwin = open();
       try { await C.collectDouyinPost(dwin, url); } catch (_) { /* 로드 실패는 무시 */ }
@@ -312,7 +329,7 @@ async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summar
     if (!(await C.douyinPuzzlePresent(dwin))) {
       emit('▶ 도우인 퍼즐 해결됨 — 같은 링크 재접속');
       if (typeof notify === 'function') notify('도우인 퍼즐 해결됨', '같은 링크부터 이어서 수집합니다.', { slack: true });
-      return;
+      return true;
     }
     const mins = Math.round((Date.now() - startedAt) / 60000);
     if (mins >= nextAtMin) {
@@ -324,9 +341,10 @@ async function waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summar
 }
 // 퍼즐이 떠 있는 동안 기다렸다가 같은 링크를 다시 연다. 퍼즐이 없을 때까지 반복.
 async function douyinCollectThroughPuzzle(wins, url, ctx) {
+  if (ctx.summary.dyDesktopOff) return { kind: 'puzzle' }; // 2.0.9: 이번 실행에서 수집 창 중단됨
   let result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
   while (await C.douyinPuzzlePresent(wins.ensureDouyin())) {
-    await waitDouyinPuzzleUntilSolved(wins, { ...ctx, url });
+    if (!(await waitDouyinPuzzleUntilSolved(wins, { ...ctx, url }))) return { kind: 'puzzle' };
     ctx.summary.dySessionReqs++;
     result = await C.collectDouyinPost(wins.ensureDouyin(), url).catch(() => ({ kind: 'unknown' }));
   }
@@ -438,11 +456,13 @@ async function markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, toda
 // retryList=[{spreadsheetId,tab,r,hospName}...] 주어지면 병원 루프를 건너뛰고 그 행들만 재처리
 //   (전체 완주 후 저장한 '실패 행'만 타겟 재시도 — 이미 된 행 재스캔 방지).
 // unresolvedPath 주어지면 실행 끝에 최종 미해결(summary.retryRows)을 그 JSON 파일에 저장.
-async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null, dyRedirects = null, sink = null }) {
+async function run({ config, log, resume = false, journal = null, control = null, only = null, onlyTabs = null, retryList = null, unresolvedPath = null, runMode = 'full', notify = null, lastDouyinUrl = null, dyRedirects = null, sink = null, obsLog = null }) {
   const emit = typeof log === 'function' ? log : () => {};
   // 2.0.0: 실행 단위 ID — 이 실행에서 나온 모든 관측이 같은 run_id를 공유한다.
   // activeSink는 아래 try 직전에 건다(사전 검증에서 throw하면 finally가 안 돌아 stale로 남는 것 방지).
   activeSink = null;
+  activeObsLog = null;
+  curMonthTab = '';
   obsCtx = null;
   gidCache.clear();
   const summary = {
@@ -485,6 +505,10 @@ async function run({ config, log, resume = false, journal = null, control = null
     dySessionStartAt: 0, // 현재 도우인 세션 시작 시각(ms)
     dySkippedFresh: 0, // 최근 성공 수집(douyinRefreshDays 이내)·오래된 게시물이라 건너뛴 도우인 행 수
     dyUnverified: 0, // 퍼즐 아닌 실패 2회 → '확인불가' 스탬프 행 수
+    // 2.0.9: 도우인 공유 페이지(주 경로) 집계
+    dyShareReqs: 0, dyShareOk: 0, dyShareDeleted: 0, dyShareHidden: 0, dyShareFail: 0,
+    dyShareFailStreak: 0, dyShareOffUntil: 0,
+    dyDesktopOff: false, // 퍼즐 대기 상한 초과 → 이번 실행에서 수집 창 경로 중단
     douyinRefreshDays: Number(config.douyinRefreshDays) >= 0 ? Number(config.douyinRefreshDays) : 7,
     douyinRecentDays: Number(config.douyinRecentDays) >= 0 ? Number(config.douyinRecentDays) : 14,
   };
@@ -688,12 +712,16 @@ async function run({ config, log, resume = false, journal = null, control = null
 
   let stopped = false;
   activeSink = sink || null; // 2.0.0: 여기서부터 finally가 반드시 해제한다
+  activeObsLog = obsLog || null; // 2.0.9
   activeWriteQ = WQ.createWriteQueue({ sheets, S, emit }); // 2.0.2
   try {
     // 도우인 시작 게이트: 지난 실행의 마지막 성공 도우인 URL을 열어 봇 퍼즐 벽인지 먼저 확인.
     // 퍼즐이면 창을 띄우고 사용자 해결을 최대 10분 대기(자동 풀이 없음). 미해결이면 도우인 차단 표시.
     // 로드 실패(퍼즐 아님)는 통과 — 본수집이 판정한다.
-    if (managed.douyin && lastDouyinUrl) {
+    // 2.0.9: 프리플라이트 폐지 — 도우인은 공유 페이지가 주 경로라 시작부터 수집 창을 열 이유가 없다.
+    //   이 단계가 새벽 자동 실행을 시작 45초 만에 퍼즐 대기로 세웠다(11/17: 05:00 시작 → 5시간 대기, 수집 0건).
+    const DY_PREFLIGHT = false;
+    if (DY_PREFLIGHT && managed.douyin && lastDouyinUrl) {
       emit('도우인 프리플라이트: 봇 퍼즐 확인 중...');
       const dwin = wins.ensureDouyin();
       try { await C.collectDouyinPost(dwin, lastDouyinUrl); } catch (_) { /* 로드 실패는 통과 */ }
@@ -733,6 +761,7 @@ async function run({ config, log, resume = false, journal = null, control = null
         emit(`… 월 작업 간 휴식 ${Math.round(interRestMs / 60000)}분 (차단 회피)`);
         await gatedSleep(interRestMs, control);
       }
+      curMonthTab = grp.month || '';
       if (grp.month) emit(`▶ 진행 월: ${grp.month} (${monthIdx}/${hospitalGroups.length})`);
       for (const hosp of grp.hospitals) {
         await gate(control); // 병원 시작 전 일시정지/정지 확인
@@ -829,12 +858,14 @@ async function run({ config, log, resume = false, journal = null, control = null
       if (c.hold) emit(`  ⚠ 보류 ${c.hold}건 — 매칭/인증 확인 필요(자동 재시도하지 않음)`);
     }
     activeSink = null;
+    activeObsLog = null;
     obsCtx = null;
   }
 
   if (summary.xhsDeadHeld) emit(`샤오홍슈 404 삭제 보류 ${summary.xhsDeadHeld}행 — 하루 한 번의 404로는 삭제날짜를 찍지 않음(2.0.8, 다른 날 반복 + 모바일 확인 후 확정)`);
   if (summary.xhsRedirects) emit(`샤오홍슈 다른 게시물로 이동 ${summary.xhsRedirects}건 — 남의 수치 기입 차단(2.0.8), 해당 행은 확인불가 또는 재시도 성공`);
   if (summary.deadHeld) emit(`홈 튕김 삭제 보류 ${summary.deadHeld}행 — 카나리 미확인으로 삭제날짜를 찍지 않음(다음 실행 재판정)`);
+  if (summary.dyShareReqs) emit(`도우인 공유 페이지 ${summary.dyShareReqs}건 — 수치 ${summary.dyShareOk} · 삭제 표시 ${summary.dyShareDeleted} · 비공개·제한 ${summary.dyShareHidden} · 실패 ${summary.dyShareFail}(수집 창으로 넘김)${summary.dyDesktopOff ? ' · 수집 창은 퍼즐 미해결로 중단' : ''}`);
   if (summary.dyPuzzles || summary.dyRedirectCount) emit(`도우인 퍼즐 ${summary.dyPuzzles}회 · 확인불가 ${summary.dyUnverified}행 · 최근수집 건너뜀 ${summary.dySkippedFresh}행 · 리다이렉트 ${summary.dyRedirectCount || 0}(재시도 생략 ${summary.dyRetrySkipped}, 3일 반복 삭제 ${summary.dyRedirectDeleted})`);
   // 1.9.16: 리다이렉트 이력 정리 — 60일 넘게 안 본 항목 제거(state.json 비대 방지)
   try {
@@ -1126,6 +1157,8 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     platform: C.isDouyin(url) ? 'douyin' : 'xiaohongshu',
     postId: C.isDouyin(url) ? C.douyinPostId(url) : C.xhsNoteId(url),
     tab,
+    hospital: hospName,
+    month: curMonthTab,
     source: {
       spreadsheet_id: spreadsheetId,
       sheet_id: gidCache.has(`${spreadsheetId}|${tab}`) ? gidCache.get(`${spreadsheetId}|${tab}`) : null,
@@ -1196,12 +1229,71 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // 샤오홍슈 세션 교체 대기 중이면 여기서 기다렸다 교체하고 진행(2.0.3: 이월 없음).
   if (!isDy) await xhsRotateGate({ wins, summary, emit, control });
 
+  // 2.0.9: 도우인은 공유 페이지(iesdouyin)를 먼저 본다 — 퍼즐 없이 수치와 삭제 사유를 준다(collector.js 참고).
+  //   ok      → 그 수치로 아래 갱신 로직 진행(수집 창을 열지 않는다)
+  //   deleted → 플랫폼이 삭제를 명시. 서로 다른 2일에 확인되면 삭제날짜, 그 전엔 보류
+  //   hidden  → 비공개·심사 등(삭제 명시 아님). 종전 리다이렉트 3일 규칙과 같은 틀로 3일에 확정
+  //   unknown → 공유 페이지를 못 읽음 → 종전 수집 창 경로로 넘긴다(퍼즐 대기 상한 10분)
+  let result = null;
+  let viaShare = false;
+  if (isDy) {
+    const shareOn = !(summary.dyShareOffUntil && Date.now() < summary.dyShareOffUntil);
+    const sh = shareOn
+      ? await C.fetchDouyinShare(url).catch(() => ({ kind: 'unknown', detail: '공유 페이지 요청 실패' }))
+      : { kind: 'unknown', detail: '공유 페이지 일시 중지 중' };
+    if (shareOn) summary.dyShareReqs++;
+    const dyKey = sh.id || pid;
+    const tagDy = `[${hospName}] ${tab}!${rowNum} (${dyKey || pid})`;
+    if (sh.kind === 'ok') {
+      result = sh; viaShare = true;
+      summary.dyShareOk++; summary.dyShareFailStreak = 0;
+    } else if ((sh.kind === 'deleted' || sh.kind === 'hidden') && dyKey) {
+      summary.dyShareFailStreak = 0;
+      summary.visits = (summary.visits || 0) + 1;
+      await C.humanSleep();
+      const explicit = sh.kind === 'deleted';
+      const need = explicit ? 2 : 3;
+      const label = explicit ? '삭제 표시' : '비공개·제한';
+      if (explicit) summary.dyShareDeleted++; else summary.dyShareHidden++;
+      const rec = noteDyRedirect(summary, dyKey, today);
+      if (rec.days.length >= need) {
+        summary.dyRedirectDeleted++;
+        emit(`    [삭제판정] ${tagDy} 도우인 공유 페이지 ${label}(${sh.reason}) ${rec.days.length}일 확인(${rec.days.slice(-3).join(',')}) → 삭제(수치 유지)`);
+        await markDeleted({ sheets, spreadsheetId, tab, cols, rowNum, row, today, summary, emit, hospName, pid: dyKey, inferred: !explicit });
+        return;
+      }
+      emit(`    [의심삭제] ${tagDy} 도우인 공유 페이지 ${label}(${sh.reason}) ${rec.days.length}일째 — 삭제 보류(서로 다른 ${need}일 확인 후 확정), 수치 유지`);
+      await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: `도우인 ${label} ${rec.days.length}일째(${sh.reason})` });
+      return;
+    } else {
+      if (shareOn) {
+        summary.dyShareFail++;
+        summary.dyShareFailStreak = (summary.dyShareFailStreak || 0) + 1;
+        if (summary.dyShareFailStreak >= 5) { // 연속 실패 = 페이지가 막혔거나 바뀜 → 두드리지 않고 15분 쉰다
+          summary.dyShareFailStreak = 0;
+          summary.dyShareOffUntil = Date.now() + 15 * 60 * 1000;
+          emit(`⚠ 도우인 공유 페이지 5건 연속 실패(${sh.detail || ''}) — 15분 동안 공유 페이지 요청 중지`);
+        }
+      }
+      if (summary.dyDesktopOff) { // 수집 창은 이번 실행에서 퍼즐 미해결로 닫힘 → 이 행은 확인불가(수치 유지)
+        summary.dyUnverified++;
+        emit(`    [확인불가] ${tagDy} 도우인 공유 페이지 실패(${sh.detail || ''}) · 수집 창은 퍼즐 미해결 — 수치 유지`);
+        await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: '도우인 공유 페이지 실패 · 수집 창 퍼즐 미해결' });
+        await C.humanSleep();
+        return;
+      }
+      emit(`    ↪ ${tagDy} 도우인 공유 페이지 실패(${sh.detail || ''}) → 수집 창으로 확인`);
+    }
+  }
+
   // 창이 닫혀 있으면 ensure*()가 새 창을 만들어 계속 — 세션은 파티션에 있어 유지됨.
   // 규칙 2: 도우인 → 도우인 전용 창으로 수집 (dead 판정 없음)
-  if (isDy) summary.dySessionReqs++; // 1.9.14: 퍼즐 규칙 실측용(세션 몇 번째 요청에서 퍼즐이 뜨는지)
-  let result = isDy
-    ? await C.collectDouyinPost(wins.ensureDouyin(), url)
-    : await C.collectPost(wins.ensureXhs(), url);
+  if (!result) {
+    if (isDy) summary.dySessionReqs++; // 1.9.14: 퍼즐 규칙 실측용(세션 몇 번째 요청에서 퍼즐이 뜨는지)
+    result = isDy
+      ? await C.collectDouyinPost(wins.ensureDouyin(), url)
+      : await C.collectPost(wins.ensureXhs(), url);
+  }
 
   // 차단 회피: 게시물 사이 랜덤 지연 + 주기적 긴 휴식.
   summary.visits = (summary.visits || 0) + 1;
@@ -1213,7 +1305,9 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   // RAM 상한: 게스트 xhs는 N게시물마다 수집창을 재생성해 렌더러 힙 누수를 끊는다.
   // 롱브레이크와 독립된 전용 카운터(글로벌 visits는 도우인 포함이라 불규칙) — 쿠키는
   // 파티션에 유지되어 워밍업 재수행이 필요 없다(무거운 피드 재로드 회피).
-  if (C.isDouyin(url)) {
+  if (viaShare) {
+    // 2.0.9: 공유 페이지로 읽은 행은 수집 창을 쓰지 않았다 — 재생성·세션 계수 없음
+  } else if (C.isDouyin(url)) {
     summary.douyinVisits = (summary.douyinVisits || 0) + 1;
     // 1.9.14: 실패한 방문 뒤엔 재생성하지 않는다 — 퍼즐 페이지를 날려버리면 감지·해결이 불가능해진다.
     if (result.kind === 'ok' && summary.douyinVisits % C.DOUYIN_RECYCLE_EVERY === 0) {
@@ -1266,8 +1360,14 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   if (isDy && result.kind !== 'ok') {
     if (await C.douyinPuzzlePresent(wins.ensureDouyin())) {
       emit(`    ⚠ [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 퍼즐 (${douyinSessionTag(summary)})`);
-      await waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary, url });
-      result = await douyinCollectThroughPuzzle(wins, url, { emit, notify, control, summary });
+      const solved = await waitDouyinPuzzleUntilSolved(wins, { emit, notify, control, summary, url });
+      result = solved ? await douyinCollectThroughPuzzle(wins, url, { emit, notify, control, summary }) : { kind: 'puzzle' };
+    }
+    if (result.kind === 'puzzle') { // 2.0.9: 대기 상한을 넘김 → 이 행은 확인불가(수치 유지), 실행은 계속
+      summary.dyUnverified++;
+      emit(`    [확인불가] [${hospName}] ${tab}!${rowNum} (${pid}) 도우인 퍼즐 미해결 — 수치 유지`);
+      await stampUnverified({ sheets, spreadsheetId, tab, cols, row, rowNum, today, mode, detail: '도우인 퍼즐 미해결' });
+      return;
     }
     if (result.kind === 'redirected') {
       // 퍼즐 해결 후 재수집이 남의 페이지로 튕김 → 위와 같은 의심삭제 처리(수치·삭제날짜 기록 없음).
@@ -1293,7 +1393,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     }
   }
   // 도우인 수집 성공 — 다음 실행 프리플라이트용 마지막 성공 URL 기록. 1.9.16: 리다이렉트 이력도 삭제(재시도 경유 포함)
-  if (isDy) { summary.lastDouyinUrl = url; forgetDyRedirect(summary, pid); }
+  if (isDy) { summary.lastDouyinUrl = url; forgetDyRedirect(summary, pid); if (result.id) forgetDyRedirect(summary, result.id); }
 
   // 1.9.13 판정 트리 — 샤오홍슈 비-ok 결과를 3층으로 분리. 세션 교체는 여기서 최대 1회(세션 한도 확정 시).
   //   dead      → 삭제(계정정지 포함). 재시도·교체 없음.
@@ -1602,8 +1702,10 @@ async function updateAuthorCells({ wins, row, rowNum, cols, emit, author, url, c
   if (!skipProfile) {
     if (isDy) {
       follower = author.fans == null ? null : author.fans; // 게시물 페이지 값 우선
-      // 아이디 열이 있을 때만 프로필 방문(抖音号 수집)
-      if (cols.authorId !== -1 && author.profileUrl) {
+      // 2.0.9: 공유 페이지가 抖音号을 함께 준다 → 프로필 방문(수집 창) 불필요. 팔로워는 그 페이지에 없어 기존 값 유지.
+      if (author.douyinId) {
+        id = author.douyinId;
+      } else if (cols.authorId !== -1 && author.profileUrl) { // 아이디 열이 있을 때만 프로필 방문(抖音号 수집)
         const key = `douyin:${author.profileUrl}`;
         let prof = authorCache.get(key);
         if (prof === undefined) {
@@ -1654,6 +1756,21 @@ module.exports = { run, gate, stopErr };
 
 // ---------- 셀프테스트 ----------
 if (require.main === module) {
+  // 2.0.9: 관측은 서버 연동(sink)과 분석용 기록(obsLog) 양쪽으로 나간다. 한쪽이 없거나 던져도 다른 쪽에는 남는다.
+  (function(){
+    const a = require('assert');
+    const got = [];
+    activeSink = null; activeObsLog = { observe: (o) => got.push(o) };
+    setObsCtx({ runId: 'r', platform: 'douyin', postId: '1', tab: 't', hospital: 'H', month: 'M', source: { row: 2 } });
+    noteObs('ok', { metrics: { likes: 1, saves: 0, comments: 0 } });
+    a.deepStrictEqual([got.length, got[0].hospital, got[0].monthTab, got[0].kind, got[0].metrics.likes, got[0].sheetTitle], [1, 'H', 'M', 'ok', 1, 't']);
+    activeSink = { observe: () => { throw new Error('x'); } };
+    noteObs('deleted', {});
+    a.strictEqual(got.length, 2, 'sink가 던져도 분석용 기록은 남는다');
+    activeSink = null; activeObsLog = null;
+    noteObs('ok', {}); // 둘 다 없으면 아무 일도 없다
+    obsCtx = null;
+  })();
   // 1.9.14: 도우인 최근수집 건너뛰기 판정
   (function(){
     const a = require('assert');
