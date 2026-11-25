@@ -895,8 +895,8 @@
       // ── 화면 틀(2.0.9): 사용 순서 안내 · 상세 설정 패널 · 플랫폼 선택 · 병원 펼침 목록 ──
       const RUN_MODE_DESC = {
         full: '모든 행을 다시 읽어 최신으로 (기본)',
-        incompleteRecheck: '빈 행 채우기 + 삭제 표시 행 재확인',
-        incomplete: '수치가 빈 행만 채움 (가장 빠름)',
+        incompleteRecheck: '못 읽은 행 다시 시도 + 삭제 표시 행 재확인 (수치 채워진 정상 행은 건너뜀)',
+        incomplete: '못 읽은 행만 다시 시도 (수치 채워진 정상 행은 건너뜀·수치 새로고침 안 함)',
         deletedRecheck: '삭제 표시 행을 전부 재확인해 오삭제 복구',
       };
       function renderRunModeDesc() { $('runModeDesc').textContent = RUN_MODE_DESC[$('runMode').value] || ''; }

@@ -1093,6 +1093,15 @@ async function finalSweep(ctx) {
   }
 }
 
+// 2.0.11: incomplete·incompleteRecheck 모드의 "끝난 행" 판정.
+// 수집상태가 'YYYY-MM-DD ...'(정상 스탬프)이고 좋아요·저장·댓글 중 하나라도 값이 있으면 true.
+// 수치 열을 못 찾았으면 빈 행으로 보아 false(방문하는 안전한 쪽).
+function isFilledNormalRow(stamp, row, cols) {
+  if (!/^\d{4}-\d{2}-\d{2}/.test(String(stamp || '').trim())) return false;
+  return [cols.like, cols.save, cols.comment].some((ci) =>
+    ci !== undefined && ci !== -1 && String((row[ci] && row[ci].value) || '').trim() !== '');
+}
+
 async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, today, emit, summary, hospName, control, managed, authorCache, notify }) {
   const row = grid[r] || [];
   const linkCell = row[cols.link];
@@ -1117,8 +1126,9 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
 
   // 실행 스코프 모드(summary.runMode):
   //  'full'             — 모든 행 재수집(수치 최신화). 삭제날짜 행은 스킵(확정).
-  //  'incompleteRecheck'— 수치 빈 행 + 삭제날짜 행 재검증(살아있으면 삭제날짜 지우고 갱신). 채워진 정상행 스킵.
-  //  'incomplete'       — 수치 빈 행만. 삭제날짜·채워진 행 모두 스킵.
+  //  'incompleteRecheck'— 미완 행 + 삭제날짜 행 재검증(살아있으면 삭제날짜 지우고 갱신). 수치 채워진 정상 스탬프 행·오늘 처리된 행 스킵.
+  //  'incomplete'       — 미완 행만(빈칸·확인불가·로그인필요·링크 재확인 재시도). 삭제날짜 행, 수치 채워진 정상 스탬프 행, 오늘 처리된 행은 스킵.
+  //                       2.0.11 전에는 수치 채움 여부를 보지 않아 정상 행도 매번 새로고침됐다. 이 모드는 수치를 갱신하지 않는다 — 정기 실행은 'full'.
   //  'deletedRecheck'   — 삭제날짜 찍힌 행만 전수 재검증. 살아있으면 삭제날짜 지우고 수치 갱신.
   //                       미완/정상행은 전부 스킵 → 과거 오삭제만 빠르게 되살리는 전용 모드.
   const mode = summary.runMode || 'full';
@@ -1144,6 +1154,12 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
     if (stamp.startsWith(today) || (stamp.startsWith('로그인필요') && stamp.includes(today))
         || (stamp.startsWith('링크오류') && stamp.includes(today))) {
       summary.skipped++; // 1.9.13: 오늘 '로그인필요' 판정 행도 이미 판단됨 → 재방문 낭비 방지. 1.9.15: 오늘 '링크오류'도(링크가 바뀌기 전엔 결과 동일)
+      return;
+    }
+    // 2.0.11: 수치가 채워져 있고 수집상태가 정상 날짜(과거) 스탬프인 행은 이미 끝난 행 → 스킵.
+    // 확인불가·로그인필요·링크 재확인·빈칸은 그대로 재시도 대상.
+    if (isFilledNormalRow(stamp, row, cols)) {
+      summary.skipped++;
       return;
     }
   }
@@ -1878,6 +1894,20 @@ if (require.main === module) {
     assert.ok(!startsToday(`차단 ${S.nowStamp(new Date(2026, 6, 19, 10, 5))}`), '오늘 차단 스탬프 → 스킵 안 함(재시도)');
     assert.ok(!startsToday('2026-07-18 23:59'), '어제 스탬프 → 스킵 안 함');
     assert.ok(!startsToday(''), '빈 값 → 스킵 안 함');
+
+    // 13b) 2.0.11 isFilledNormalRow: 정상 날짜 스탬프 + 수치 있음일 때만 true
+    {
+      const mk = (a, b, c) => [{ value: '' }, { value: a }, { value: b }, { value: c }];
+      const cs = { like: 1, save: 2, comment: 3 };
+      assert.ok(isFilledNormalRow('2026-07-18 09:00', mk('12', '3', '1'), cs), '정상 스탬프+수치 → 스킵');
+      assert.ok(isFilledNormalRow('2026-07-18 09:00', mk('0', '', ''), cs), '수치 하나만 있어도(0 포함) 스킵');
+      assert.ok(!isFilledNormalRow('2026-07-18 09:00', mk('', '', ''), cs), '수치 전부 빈칸 → 방문');
+      assert.ok(!isFilledNormalRow('확인불가 2026-07-18 09:00 삭제 보류', mk('12', '3', '1'), cs), '확인불가 → 재시도');
+      assert.ok(!isFilledNormalRow('로그인필요 2026-07-18 09:00', mk('12', '3', '1'), cs), '로그인필요 → 재시도');
+      assert.ok(!isFilledNormalRow('링크 재확인 필요', mk('12', '3', '1'), cs), '링크 재확인 → 재시도');
+      assert.ok(!isFilledNormalRow('', mk('12', '3', '1'), cs), '스탬프 빈칸 → 방문');
+      assert.ok(!isFilledNormalRow('2026-07-18 09:00', mk('12', '3', '1'), { like: -1, save: -1, comment: -1 }), '수치 열 못 찾음 → 방문');
+    }
 
     // 14) stampBlocked 재기입 생략 술어(재시도 경로): 이미 오늘 '차단' 스탬프면 재기입 생략.
     const skipBlocked = (existing, t) => {
