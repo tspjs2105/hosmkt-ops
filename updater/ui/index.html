@@ -473,6 +473,7 @@
               <button id="loadHospitals">병원 불러오기</button>
               <button id="toggleAllHosp" class="mini" style="display:none">전체 해제</button>
             </div>
+            <div id="hospMsg" class="fhelp" style="margin-top:8px;color:#b42318"></div>
             <div id="hospitalList"></div>
             <div class="fhelp" style="margin-top:8px">불러오지 않으면 모든 병원을 수집합니다. 일부만 돌리려면 불러온 뒤 체크를 조정하세요. 비고가 적힌 병원은 수집하지 않습니다.</div>
           </div>
@@ -998,7 +999,21 @@
         $('hospBtnText').textContent = !boxes.length ? '전체 병원'
           : (checked === boxes.length ? '전체 병원 (' + boxes.length + '곳)' : checked + '곳 선택');
       }
-      $('hospBtn').addEventListener('click', (e) => { e.stopPropagation(); $('hospPop').hidden = !$('hospPop').hidden; });
+      // 2.0.11: 열면 목록을 자동으로 불러오고(예전처럼 바로 보이게), 창이 화면 왼쪽 밖으로 잘리지 않게 옮긴다.
+      function placeHospPop() {
+        const p = $('hospPop');
+        p.style.right = '0';
+        const r = p.getBoundingClientRect();
+        if (r.left < 8) p.style.right = (r.left - 8) + 'px';
+      }
+      $('hospBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        $('hospPop').hidden = !$('hospPop').hidden;
+        if (!$('hospPop').hidden) {
+          placeHospPop();
+          if (typeof hospitalsLoaded !== 'undefined' && !hospitalsLoaded && !$('loadHospitals').disabled) $('loadHospitals').click();
+        }
+      });
       document.addEventListener('click', (e) => { if (!$('hospWrap').contains(e.target)) $('hospPop').hidden = true; });
       $('hospitalList').addEventListener('change', renderHospBtn);
       $('toggleAllHosp').addEventListener('click', () => setTimeout(renderHospBtn, 0));
@@ -1401,14 +1416,20 @@
         const btn = $('loadHospitals');
         btn.disabled = true;
         btn.textContent = '불러오는 중…';
+        $('hospMsg').textContent = '';
         try {
           const res = await window.api.listHospitals();
           if (res.error) {
             appendLog('[병원 불러오기 실패] ' + res.error);
+            $('hospMsg').textContent = '병원 불러오기 실패: ' + res.error;
             return;
           }
           renderHospitals(res.hospitals || []);
           appendLog('병원 ' + (res.hospitals || []).length + '곳 불러옴.');
+          if (!(res.hospitals || []).length) $('hospMsg').textContent = '이 탭에서 병원을 찾지 못했습니다(대상 탭을 확인하세요).';
+          placeHospPop();
+        } catch (err) {
+          $('hospMsg').textContent = '병원 불러오기 오류: ' + (err && err.message ? err.message : err);
         } finally {
           btn.disabled = false;
           btn.textContent = '병원 불러오기';
