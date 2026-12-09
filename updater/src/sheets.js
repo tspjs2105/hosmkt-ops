@@ -460,11 +460,15 @@ async function readTabGrid(sheets, spreadsheetId, tabTitle) {
   );
 }
 
-// 셀에서 URL 추출: 하이퍼링크 우선, 없으면 평문 URL 텍스트
+// 셀에서 URL 추출.
+// 2.0.12: 칸 글자가 통째로 주소(공백 없는 http(s) 주소 하나)면 글자를 먼저 쓴다 — 담당자가 칸 글자를 새 주소로
+//   바꿔도 옛 하이퍼링크(죽은 /404 주소 등)가 칸에 남아 옛 주소를 읽던 문제. 그 밖에는 종전대로
+//   하이퍼링크 우선, 없으면 http(s)로 시작하는 평문.
 function cellUrl(cell) {
   if (!cell) return null;
+  const v = String(cell.value == null ? '' : cell.value).trim();
+  if (/^https?:\/\/\S+$/i.test(v)) return v;
   if (cell.hyperlink) return cell.hyperlink;
-  const v = String(cell.value || '').trim();
   if (/^https?:\/\//i.test(v)) return v;
   return null;
 }
@@ -673,6 +677,16 @@ if (require.main === module) {
   assert.strictEqual(cellUrl({ value: '링크', hyperlink: 'http://a' }), 'http://a');
   assert.strictEqual(cellUrl({ value: 'https://b', hyperlink: null }), 'https://b');
   assert.strictEqual(cellUrl({ value: '텍스트', hyperlink: null }), null);
+  // 2.0.12: 링크 글자 우선 — 칸 글자가 통째로 주소면 하이퍼링크보다 먼저
+  assert.strictEqual(cellUrl({ value: ' https://www.xiaohongshu.com/explore/new1 ', hyperlink: 'https://www.xiaohongshu.com/404?source=note' }),
+    'https://www.xiaohongshu.com/explore/new1', '글자=새 주소, 하이퍼링크=옛 /404 → 새 주소');
+  assert.strictEqual(cellUrl({ value: '링크', hyperlink: 'https://x.com/a' }), 'https://x.com/a', '글자=링크 → 하이퍼링크');
+  assert.strictEqual(cellUrl({ value: '메모 주소', hyperlink: 'https://x.com/b' }), 'https://x.com/b', '메모 글자 → 하이퍼링크');
+  assert.strictEqual(cellUrl({ value: 'https://x.com/c 공유문구', hyperlink: 'https://x.com/d' }), 'https://x.com/d', '주소+문구 글자 → 하이퍼링크');
+  assert.strictEqual(cellUrl({ value: 'https://x.com/e 공유문구', hyperlink: null }), 'https://x.com/e 공유문구', '하이퍼링크 없으면 종전처럼 평문');
+  assert.strictEqual(cellUrl({ value: '', hyperlink: null }), null, '빈칸');
+  assert.strictEqual(cellUrl({ value: null, hyperlink: null }), null, 'null 값');
+  assert.strictEqual(cellUrl(null), null, 'null 칸');
 
   // currentMonthTabName
   assert.strictEqual(currentMonthTabName(new Date(2026, 6, 5)), '7월');
