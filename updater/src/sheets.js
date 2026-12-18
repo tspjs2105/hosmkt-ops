@@ -45,6 +45,9 @@ function detectColumns(rowLabels) {
   const eq = (...opts) => (l) => opts.includes(l);
   const startsWith = (p) => (l) => l.startsWith(p);
 
+  // 2.0.13: 작성자 이름 열은 '계정명'(기자단·브랜드 탭)을 먼저, 없으면 '이름'(병원 KOL·KOC 탭).
+  const accountName = find(eq('계정명'));
+
   return {
     like: find(startsWith('좋아요')),
     comment: find(eq('댓글', '댓글수')),
@@ -53,7 +56,8 @@ function detectColumns(rowLabels) {
     deleted: find((l) => l.includes('삭제')),
     authorId: find(startsWith('아이디')),
     follower: find(startsWith('팔로워')),
-    authorName: find(eq('이름')),
+    authorName: accountName !== -1 ? accountName : find(eq('이름')),
+    authorNameFillOnly: accountName !== -1, // '계정명'은 담당자가 손으로 적는 탭이 있어 빈칸만 채운다
     collectedAt: find(startsWith('수집상태')),
     postedAt: find((l) => l.includes('게시일')), // 1.9.14: 최초게시일/게시일 — 도우인 최근 게시물 우선 판정용
     width: rowLabels.length, // 2.0.7: 헤더 열 수 — 이 너머는 시트에 열이 없을 수 있다(10/7 온리프 6.기자단 K열 쓰기로 배치 238셀 전멸)
@@ -618,6 +622,17 @@ if (require.main === module) {
   assert.strictEqual(cols3.comment, 14);
   assert.strictEqual(cols3.link, 15);
   assert.strictEqual(cols3.deleted, 11);
+  assert.strictEqual(cols3.authorNameFillOnly, false); // '이름'은 종전대로 최신값 기입
+
+  // 2.0.13: '계정명' 열 — 머리글 순서와 무관하게 인식 / 브랜드 KOL / '이름'과 함께 있을 때
+  const cols4 = detectColumns(['NO.', '아이디', '팔로워수', '계정명', '업로드 날짜', '삭제 날짜', '좋아요', '저장수', '댓글수', '링크', '수집상태']);
+  assert.strictEqual(cols4.authorName, 3);
+  assert.strictEqual(cols4.authorNameFillOnly, true);
+  assert.strictEqual(cols4.deleted, 5);
+  assert.strictEqual(cols4.link, 9);
+  assert.strictEqual(cols4.collectedAt, 10);
+  assert.strictEqual(detectColumns(['이름', '계정명', '링크', '좋아요']).authorName, 1);
+  assert.strictEqual(detectColumns(['아이디', '팔로워수', '링크', '좋아요']).authorNameFillOnly, false);
 
   // decideAuthorUpdate: 빈값 유지·덮어쓰기·동일값 스킵
   assert.strictEqual(decideAuthorUpdate('米娅', ''), null); // 빈 값 → 유지

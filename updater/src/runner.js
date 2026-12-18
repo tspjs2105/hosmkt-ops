@@ -1201,7 +1201,7 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
         // 2.0.7: 오른쪽 칸은 헤더가 거기까지 있을 때만(예: 비고 열). 헤더가 수집상태에서 끝나면 시트에 그 열이 없어
         //   "Range exceeds grid limits"로 배치 전체가 실패한다(10/7 온리프 6.기자단, 238셀) → 수집상태 한 칸에 합쳐 쓴다.
         const note = '샤오홍슈 404페이지 발견. 죽은 링크이니 새로운 주소를 주세요.';
-        const hasRight = cols.collectedAt + 1 < (cols.width || 0);
+        const hasRight = hasNoteCell(cols);
         await qWrite(sheets, spreadsheetId, tab, hasRight
           ? [{ col: cols.collectedAt, rowNum, value: '링크 재확인 필요' }, { col: cols.collectedAt + 1, rowNum, value: note }]
           : [{ col: cols.collectedAt, rowNum, value: `링크 재확인 필요 — ${note}` }]);
@@ -1686,6 +1686,12 @@ async function processRow({ sheets, wins, spreadsheetId, tab, grid, r, cols, tod
   }
 }
 
+// 수집상태 오른쪽 칸에 안내문을 써도 되는지 — 헤더가 거기까지 있고(2.0.7), 그 칸이 계정명 열이 아닐 때(2.0.13: 기자단 탭은 계정명이 수집상태 바로 오른쪽).
+function hasNoteCell(cols) {
+  const right = cols.collectedAt + 1;
+  return right < (cols.width || 0) && right !== cols.authorName;
+}
+
 // 작성자 열 한 칸 갱신 판정 후 pending에 push(직접 쓰기 대신 배치). 열 존재 && 수집값 있음 && 기존과 다를 때만.
 // existingRaw는 호출부에서 (팔로워의 경우) 콤마 제거 후 넘긴다.
 function pushAuthorCol(pending, colIdx, rowNum, existingRaw, next, label, changed, summary) {
@@ -1764,8 +1770,11 @@ async function updateAuthorCells({ wins, row, rowNum, cols, emit, author, url, c
     (row[cols.authorId] && row[cols.authorId].value) || '', id, '아이디', changed, summary);
   pushAuthorCol(pending, cols.follower, rowNum,
     String((row[cols.follower] && row[cols.follower].value) || '').replace(/,/g, ''), follower, '팔로워', changed, summary);
-  pushAuthorCol(pending, cols.authorName, rowNum,
-    (row[cols.authorName] && row[cols.authorName].value) || '', name, '이름', changed, summary);
+  // 2.0.13: '계정명' 열은 빈칸만 채운다(담당자가 적은 값 보존). '이름' 열은 종전대로.
+  const nameNow = String((row[cols.authorName] && row[cols.authorName].value) || '').trim();
+  if (!(cols.authorNameFillOnly && nameNow !== '')) {
+    pushAuthorCol(pending, cols.authorName, rowNum, nameNow, name, cols.authorNameFillOnly ? '계정명' : '이름', changed, summary);
+  }
 }
 
 module.exports = { run, gate, stopErr };
@@ -1934,6 +1943,25 @@ if (require.main === module) {
     assert.ok(C.isDeadNoinfo({ status: 'noinfo', path: '/explore?source=404' }), 'explore 홈 튕김은 삭제');
     assert.ok(!C.isDeadNoinfo({ status: 'noinfo', path: '/login?redirectPath=x' }), '/login은 차단(삭제 아님)');
     assert.ok(!C.isDeadNoinfo({ status: 'noinfo', path: '/website-login/error' }), 'website-login은 차단(삭제 아님)');
+
+    // 2.0.13: '계정명' 열은 빈칸만, '이름' 열은 종전대로 최신값
+    const nameWrites = async (header, existing) => {
+      const c = S.detectColumns(['NO.', '아이디', '팔로워수', header, '링크', '좋아요']);
+      const row = ['1', '27007322041', '0', existing, '', ''].map((value) => ({ value }));
+      const pending = [];
+      await updateAuthorCells({ row, rowNum: 5, cols: c, emit: () => {}, author: { nickname: '椰椰ye' }, url: 'https://www.xiaohongshu.com/explore/6b0ea7d80000000001031400',
+        summary: { updatedCells: 0 }, authorCache: new Map(), changed: [], pending });
+      return pending;
+    };
+    assert.deepStrictEqual(await nameWrites('계정명', ''), [{ col: 3, rowNum: 5, value: '椰椰ye' }], '계정명 빈칸은 채움');
+    assert.deepStrictEqual(await nameWrites('계정명', '담당자가 적은 이름'), [], '계정명에 적힌 값은 보존');
+    assert.deepStrictEqual(await nameWrites('이름', '옛 이름'), [{ col: 3, rowNum: 5, value: '椰椰ye' }], '이름 열은 종전대로 갱신');
+    assert.deepStrictEqual(await nameWrites('업로드 날짜', ''), [], '이름·계정명 열이 없으면 쓰지 않음');
+    const press = ['NO.', '아이디', '팔로워수', '업로드 날짜', '삭제 날짜', '좋아요', '저장수', '댓글수', '링크', '수집상태'];
+    assert.strictEqual(hasNoteCell(S.detectColumns(press)), false, '수집상태가 마지막이면 오른쪽 칸 없음');
+    assert.strictEqual(hasNoteCell(S.detectColumns([...press, '계정명'])), false, '오른쪽이 계정명이면 안내문을 쓰지 않음');
+    assert.strictEqual(hasNoteCell(S.detectColumns([...press, '비고'])), true, '오른쪽이 비고면 종전대로 씀');
+    assert.strictEqual(S.detectColumns([...press, '계정명']).authorName, 10, '맨 오른쪽 계정명 열 인식');
 
     console.log('runner.js 셀프테스트 통과');
   })().catch((e) => {
